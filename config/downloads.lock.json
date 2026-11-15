@@ -1,0 +1,77 @@
+{
+  "schema": 1,
+  "date": "2026-11-16",
+  "assets": {
+    "momask": {
+      "url": "https://codeload.github.com/EricGuo5513/momask-codes/zip/94a6636c9c463b7a9414c3401a6f1b67e6c51824",
+      "file": "momask-source.zip",
+      "sha256": "c24c9479812a155cb1660220fc72fd44bbd15862521378307f47d5aaf9c69751",
+      "bytes": 1182898,
+      "marker": "momask-codes-94a6636c9c463b7a9414c3401a6f1b67e6c51824/gen_t2m.py"
+    },
+    "clip_source": {
+      "url": "https://codeload.github.com/openai/CLIP/zip/d05afc436d78f1c48dc0dbf8e5980a9d471f35f6",
+      "file": "clip-source.zip",
+      "sha256": "c665a33987c7365078c9988fdae5699026ec75cc4424bc0d59ab2599df22229a",
+      "bytes": 4320082
+    },
+    "uv": {
+      "url": "https://releases.astral.sh/github/uv/releases/download/0.13.8/uv-x86_64-pc-windows-msvc.zip",
+      "file": "uv-0.13.8.zip",
+      "sha256": "529e78a9cec6cd7e3e014f7ecd8bda0c113969d4ed0f2efeedb85c30943325b8"
+    },
+    "ffmpeg": {
+      "url": "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.0.2-essentials_build.zip",
+      "file": "ffmpeg-9.0.2.zip",
+      "sha256": "60f467265b1e312373dbcd92200c2618a74850f98d3d078e94296bb3fa2047ba",
+      "marker": "ffmpeg-9.0.2-essentials_build/bin/ffmpeg.exe"
+    },
+    "vrf": {
+      "url": "https://github.com/ValveResourceFormat/ValveResourceFormat/releases/download/20.0/cli-windows-x64.zip",
+      "file": "vrf-cli-20.0.zip",
+      "sha256": "d32ab327b8bbb42a2528866afb03bb582bdb779d0005488da32b90292afd3ff5"
+    },
+    "tcc": {
+      "url": "https://download.savannah.gnu.org/releases/tinycc/tcc-0.9.27-win64-bin.zip",
+      "file": "tcc-0.9.27-win64.zip",
+      "sha256": "34a721949a2583fdff725312da092fa0f5f1f284b702e6f811c6954714faabb2"
+    },
+    "dolly_source": {
+      "url": "https://codeload.github.com/cravvnn/deadlock-dolly/zip/refs/tags/v0.7.22-beta",
+      "file": "dolly-source-0.7.22.zip",
+      "sha256": "06359f4aee149235316570243f4f6d4afb1657e648d1acff5ea91aaa94f141cf"
+    },
+    "dolly_portable": {
+      "url": "https://github.com/cravvnn/deadlock-dolly/releases/download/v0.7.22-beta/Deadlock_Dolly_0.7.22-beta_Windows_x64.zip",
+      "file": "dolly-portable-0.7.22.zip",
+      "sha256": "ba23fe7ab38f3ee5909f1b095256538c97563dae7f3051f17c44707f8801de78"
+    },
+    "clip_weights": {
+      "url": "https://openaipublic.azureedge.net/clip/models/40d365715913c9da98579312b702a82c18be219cc2a73407c4526f58eba950af/ViT-B-32.pt",
+      "file": "ViT-B-32.pt",
+      "sha256": "40d365715913c9da98579312b702a82c18be219cc2a73407c4526f58eba950af"
+    },
+    "virtual_10": {
+      "url": "https://github.com/MScholtes/VirtualDesktop/releases/download/V1.21/VirtualDesktop.exe",
+      "file": "VirtualDesktop.exe",
+      "sha256": "1b05d47c393bfed4453112672cbaf852f803bfedfb9bba2840d2abada1995c7e"
+    },
+    "virtual_11": {
+      "url": "https://github.com/MScholtes/VirtualDesktop/releases/download/V1.21/VirtualDesktop11.exe",
+      "file": "VirtualDesktop11.exe",
+      "sha256": "f6532db79f6f0e4018ce77f08805d3fd3f7bb076cbfbac0ac8189fe5376d9e82"
+    },
+    "virtual_24h2": {
+      "url": "https://github.com/MScholtes/VirtualDesktop/releases/download/V1.21/VirtualDesktop11-24H2.exe",
+      "file": "VirtualDesktop11-24H2.exe",
+      "sha256": "8334b529d19e71662950821c91ed996a0e92df41c8d0a077e95151aa7041cb35"
+    }
+  },
+  "csdk13": {
+    "source_page": "https://deadlockmodding.pages.dev/modding-tools/csdk-13",
+    "drive_file_id": "1bAM-S06aLAzX6mUOVdkhCoznj7SvwMZC",
+    "checksum_policy": "upstream publishes no independent digest; record on first download"
+  },
+  "momask_commit": "94a6636c9c463b7a9414c3401a6f1b67e6c51824",
+  "momask_weights_sha256": "3ed737fe352c4cdc671b0c133d6c0090690468d58832bd883686188d5f333ec7"
+}

@@ -1,68 +1,64 @@
-# Установка на другом компьютере
+# Автоматическая установка на чистой Windows
 
-## Что требуется
+Версия 0.2.0. Входная точка — `setup.ps1` в корне репозитория. Никакие пути из авторского компьютера не требуются.
 
-| Компонент | Реплеи | S2FM | Откуда |
-|---|---|---|---|
-| Windows x64, драйвер GPU, Steam и доступ к Deadlock | Да | Ресурсы игры | Собственная установка Steam |
-| Python 3.12 x64 | Да | MCP/очередь | [python.org](https://www.python.org/downloads/windows/) |
-| FFmpeg + FFprobe, одна папка | Да | Да | [FFmpeg](https://ffmpeg.org/download.html) |
-| Dolly source + portable одного тега | Да | Нет | [upstream releases](https://github.com/cravvnn/deadlock-dolly/releases) |
-| VirtualDesktop helper для версии Windows | Да | Нет | [MScholtes/VirtualDesktop](https://github.com/MScholtes/VirtualDesktop) |
-| Совместимый SDK с S2FM и ресурсами | Нет | Да | Установить отдельно; ниже |
-| Python 3.8 x64 + PySide2/shiboken2 5.15.2.1 | Нет | Native Qt bridge | [Python](https://www.python.org/downloads/windows/) / PyPI |
-| ValveResourceFormat CLI | Нет | Каталог/декодирование моделей | [Source 2 Viewer](https://github.com/ValveResourceFormat/ValveResourceFormat/releases) |
-| MSVC x64 Build Tools (cl/link) | Нет | Сборка bridge DLL | [Microsoft](https://visualstudio.microsoft.com/visual-cpp-build-tools/) |
-| MoMask, PyTorch/CUDA, checkpoints | Нет | Только text-to-motion | [MoMask](https://github.com/EricGuo5513/momask-codes) |
-
-Базовая целевая машина прошлых проверок: RTX 3060 12 ГиБ, RAM 32 ГиБ. Это **не минимальные требования** и не гарантия отсутствия лагов. Конкретные версии зафиксированы в исходном конвейере; обновление требует новой проверки.
-
-## Навыки и конфигурация
-
-`scripts/install_skills.py` копирует оба навыка в `.agents/skills` для Codex или `.claude/skills` для Claude Code. User scope: домашние каталоги этих же имён. Он не меняет агентские настройки, не включает MCP и не загружает зависимости. Не устанавливайте одновременно плагин и копии с теми же именами — возможны дубли.
-
-Пути храните только в `config/machine.local.json` (игнорируется Git). `source`, `bundle`, `game`, `virtual_desktop`, `python_deps` нужны record.py. `runtime_root`, `sdk_root`, `project_root`, `python312_home`, `python38_home`, `ffmpeg`, `ffprobe`, `resource_desk` нужны S2FM. Примеры D: замените реальными путями. Для native C/Valve-конвертера используйте короткие ASCII-пути без кавычек, новой строки и завершающего слэша. FFprobe должен лежать рядом с FFmpeg: так работает текущий bridge.
-
-## Реплеи
-
-1. Установите Deadlock через Steam, получите `.dem` средствами игры. Один match ID не скачивает файл.
-2. Скачайте Dolly source и portable **одного тега**, сверьте upstream digest. Пакетный record.py использует private API **v0.7.22-beta**; прежняя проверка была с build 6860. Это не поддержка текущей игры. Сначала используйте реальный compatibility preflight. Для нового тега адаптируйте API в отдельной копии и проведите короткую проверку; не меняйте pin/hash игры для обхода отказа.
-3. Установите зависимости из этого тега в отдельный Python 3.12 environment или каталог `python_deps`. Исторически дополнительно использовался `soundfile==0.13.1`. Не смешивайте код и native DLL из разных релизов.
-4. Укажите совместимый VirtualDesktop helper. Создайте отдельный виртуальный desktop; проверьте его наличие. `job.desktop` — **с 1**, CLI helper — **с 0**. Никогда не переключайте активный desktop скриптом.
-5. Без `--record` record.py проверяет игру/демо/Dolly; затем сделайте один короткий захват. Исходная HUD-композиция рассчитана на 2560×1440; для другого размера измените layout, проверьте превью. Тест 1080p не доказывает правильность старой обрезки.
-
-## S2FM runtime
-
-**Граница переноса:** исходный хост использует отдельно настроенный CSDK 13 с настоящими ресурсами Deadlock и offline policy. В репозитории нет дистрибутива SDK и ссылки на непроверенный переупакованный бинарник. Установка Steam Deadlock сама по себе не устанавливает совместимый S2FM. [S2FM Mod Pack](https://github.com/TVConstantine/S2FM_Mod_Pack) — reference ABI/дополнительные средства, а не замена SDK. Получите совместимую установку отдельно и убедитесь, что доступ к ней и ресурсам у вас есть. Если её нет, агент должен назвать этот конкретный блокер, а не обещать автоматическую установку.
-
-1. Заполните конфиг. Materialize создаёт **новый runtime_root** и не пишет в SDK/Steam:
+## Одна команда
 
 ```powershell
-python scripts/materialize_runtime.py --config config/machine.local.json
+.\setup.ps1 -Features all -Agent both
 ```
 
-Каталог не должен существовать; при повторной настройке выберите новый каталог и сохраните прежний. В шаблонах заменяются только заранее объявленные пути. `resource_desk` может указывать на уже используемую общую очередь; вторая очередь для одной GPU недопустима. Новая копия диспетчера создаётся в runtime_root/resource-desk, но не запускается автоматически.
+Если навыки уже установлены плагином, задайте `-Agent none`. Для одного агента — `codex` или `claude`. `-Features s2fm` готовит сцены/мост, `replay` — захват реплеев, `momask` — S2FM и text-to-motion. `tooling` — маленькая проверка bootstrap без игры/SDK/моделей. `-PlanOnly` ничего не скачивает и не устанавливает.
 
-2. Создайте Python 3.12 venv в `<runtime>/s2fm-file-mcp/.venv`, установите его requirements.txt. `mcp==2.3.0` — используемый API, не FastMCP 1.x. Установите runtime38-requirements.txt через Python 3.8 с `--target <runtime>/s2fm-file-mcp/runtime38`. Внутрипроцессный Qt использует отдельный Python 3.8; не подменяйте его 3.12.
-3. Установите Source2Viewer-CLI и его соседние файлы в `<runtime>/s2fm-file-mcp/tools/vrf20/`; не копируйте один EXE без зависимостей. Версия 20 использовалась раньше; новое декодирование квалифицируйте заново.
-4. В x64 Native Tools Command Prompt соберите `native/bridge.c`:
+Если Windows блокирует локальный PowerShell-скрипт, можно выполнить его с разрешением только для этого процесса: `powershell -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1 -Features all -Agent both`. Системная execution policy не меняется; скрипт должен быть из этого репозитория.
 
-```text
-cl /nologo /LD /O2 bridge.c /link /DEF:s2fm_mcp.def /OUT:s2fm_mcp.dll user32.lib
+Параметры:
+
+| Параметр | Назначение |
+|---|---|
+| `-Root D:\DeadlockAnimations` | Диск/каталог кэшей, SDK, моделей, окружений и проектов; F: предпочитается автоматически |
+| `-GamePath D:\SteamLibrary\steamapps\common\Deadlock` | Если автообнаружение Steam не нашло игру |
+| `-SdkPath D:\Reduced_CSDK_13` | Использовать свою отдельную SDK-установку; конфиги моста резервируются |
+| `-SdkArchive D:\Downloads\Reduced_CSDK_13.7z` | Использовать уже скачанный архив вместо повторной загрузки |
+| `-ResourceDesk D:\shared-resource-desk` | Переиспользовать одну существующую очередь GPU/RAM на этом ПК |
+| `-DeferNetworkPolicy` | Подготовить файлы без UAC; отчёт намеренно останется incomplete до установки правил |
+
+Root должен быть коротким ASCII-путём вне OneDrive/Desktop/Documents. Steam и SDK должны быть разными папками. Предусмотрите место для второй копии игровых ресурсов, архивов, Python/Qt, PyTorch и весов: размер зависит от установленной версии игры и может занимать десятки гигабайт. Ни число файлов, ни запас места не доказывают совместимость драйвера/игры.
+
+## Что выполняется
+
+1. PowerShell скачивает uv 0.13.8 и проверяет закреплённый SHA-256. Затем uv ставит Python 3.12.8 внутрь Root, без добавления PATH/регистрации системного Python.
+2. Создаётся своё setup-окружение с py7zr/gdown. Ищутся Steam-библиотеки, проверяется настоящий executable Deadlock.
+3. Для S2FM скачивается CSDK 13 из ссылки на [странице авторов сообщества](https://deadlockmodding.pages.dev/modding-tools/csdk-13). Его большой архив не хранится в Git. У авторов нет независимого SHA-256: установщик сохраняет хеш первой загрузки и проверяет его при повторе; это не выдаётся за подпись Valve. Квота/CAPTCHA хостинга может потребовать внешнего действия — тогда передайте архив через `-SdkArchive` и повторите ту же команду.
+4. Из установленного Steam Deadlock **только читаются** VPK, кроме shader VPK, и каталоги cfg/maps/panorama/resource; они копируются в отдельный SDK по инструкции его авторов. Старые отличающиеся SDK-файлы сохраняются в backup. Включается readonly_tools_asset_info.bin и создаётся addon deadlock_sfm_check.
+5. Ставятся Python 3.8.20, PySide2/shiboken2 5.15.2.1, MCP 2.3.0 и VRF CLI 20.0. TinyCC 0.9.27 собирает собственную DLL с путями этого ПК; она регистрируется в обоих enginetools-файлах SDK. Native bridge зависит от ABI этой версии SDK.
+6. Ставится отдельный Python probe и его DLL; Windows UAC разрешает helper установить WFP-ограничения только для executable-файлов выбранного SDK. Реальный сетевой probe должен подтвердить запрет. Редактор и Steam не повышают привилегии, чужие правила не снимаются. Исходники политики лежат в runtime/guard; `wfp_offline.py --remove` снимает только собственные фильтры.
+7. Пустой user-authored DMX-шаблон карты/камеры переводится Valve-конвертером и проверяется обратно. Геометрия/текстуры игры в шаблон не встроены. Получается настоящий каталог MCP; приложение не запускается.
+8. Для replay скачиваются Dolly v0.7.22-beta source и portable с проверкой хешей, Python-зависимости и VirtualDesktop по версии Windows. Список desktops только читается. Новый игровой захват потребует отдельный replay preflight; чужой игровой процесс не используется.
+9. Для MoMask скачиваются код закреплённого commit, CLIP и официальные HumanML3D weights; ставятся Python 3.10.16, PyTorch 2.2.2 CUDA 12.1 и согласованные зависимости. Wrapper `--check` проверяет файлы, модель не загружается. Этот CUDA-набор должен поддерживать конкретную карту/драйвер; первый запрос генерации проходит свою короткую проверку.
+10. Пишутся готовые config/locator, отчёт и необязательные навыки выбранным агентам. Eager MCP, службы, автозапуск и GPU-генерация не включаются.
+
+Все бинарные/исходные автоматические загрузки перечислены в `config/downloads.lock.json` с точными URL/SHA-256; исключение — CSDK с явно указанной first-download политикой. uv проверяет свои управляемые сборки Python; Python-пакеты ставятся из официальных PyPI/PyTorch индексов с зафиксированными прямыми версиями. Транзитивные зависимости не объявляются полностью воспроизводимым lockfile.
+
+## Готовые файлы и продолжение
+
+- `<Root>/machine.local.json` — все пути для обоих навыков.
+- `<Root>/setup-report.json` — результаты этапов; `complete=false` означает незавершённую установку.
+- `<Root>/projects/Deadlock_Empty_Template.dmx` — исходная сцена с картой/камерой.
+- `<Root>/runtime-0.2.0/s2fm-file-mcp` — исходники/окружение моста и call.py.
+- `<Root>/mcp-catalog.json` — реально прочитанные схемы.
+- `<Root>/claude-mcp.example.json` — готовый пример подключения; автоматически постоянно не включается.
+- `references/installation.local.json` в скопированных навыках — указатель для агента, чтобы не искать пути.
+
+Повторите ту же setup-команду при прерванной загрузке. Проверенные архивы переиспользуются. При конфликте с чужим каталогом/навыком данные сохраняются и выдаётся точный конфликт. Пользовательские изменённые исходники runtime не перезаписываются; для другой версии используйте новый Root.
+
+```powershell
+.\run-mcp.ps1 -Root F:\DeadlockAnimations -Output F:\DeadlockAnimations\catalogue.json
+.\run-mcp.ps1 -Root F:\DeadlockAnimations -CallsFile F:\MyScene\workflow.json -Output F:\MyScene\result.json
 ```
 
-Рабочая папка — `<runtime>/s2fm-file-mcp/native`. Исходный `bridge.c` материализован с путями **этого ПК**. DLL прежнего компьютера использовать нельзя. Исходник ToolSystem2_001 зависит от ABI; совместимость с другим SDK не гарантирована.
-5. Только в собственной SDK-копии: скопируйте DLL в `game/bin/win64/tools/s2fm_mcp.dll`. Сохраните резервные копии `game/bin/enginetools.txt` и `game/bin/sdkenginetools.txt`; в `m_EngineTools` по реальному KV3-синтаксису данного SDK добавьте запись `m_Name = "s2fm_mcp"`, `m_FriendlyName = "S2FM MCP background bridge"`, `m_Library = "tools/s2fm_mcp.dll"`, `m_AssetTypes = []`. Steam-установку не изменяйте. Подготовьте рабочий addon `deadlock_sfm_check` с совместимыми ресурсами. Наличие этих файлов проверяет doctor, их семантику подтверждает реальный импорт/рендер.
-6. Worker сохраняет исходную проверку **SDK-scoped offline policy**: ожидает `sdk/_guard_tools/csdk_net_probe.exe` (копия Python 3.12 python.exe) и запрет исходящих соединений executable-файлов SDK. Probe использует установленный `python312_home`, запускает `guard/tools/probe_network.py` и ожидает WinError 10013 для двух тестовых адресов. `guard/wfp_offline.py` содержит существующую реализацию WFP по executable; она требует admin для установки/удаления фильтров, сохраняет `wfp_rules.json`, `--remove` отменяет свои фильтры. **Materialize/doctor её не запускают.** Перед применением проверьте SDK-путь и действующие ограничения компьютера. Не отключайте защиту и не удаляйте чужие правила. Если установка ограничений не разрешена, остановитесь на точном блокере. Worker/editor всегда запускаются обычным пользователем.
-7. Создайте `project_root/MCP_Copies`, сохраните совместимую одношотовую DMX-сцену с картой и камерой в отдельном проекте; это исходный шаблон. Шаблон с игровыми ресурсами в Git не включён. Его подготовка в установленном редакторе — первоначальный шаг пользователя/администратора; дальнейшие сцены агент ведёт через MCP в фоне. `dmxconvert.exe` должен читать и обратно преобразовывать эту сцену.
-8. Проверьте `doctor --mode s2fm`, затем каталог через `call.py --output ...`. Весь рабочий цикл выполняйте одним `--calls-file`. Для stdio MCP при ручном подключении: command=`<bridge>/.venv/Scripts/python.exe`, args=`["-X","utf8","<bridge>/server.py"]`, cwd=`<bridge>`. Автоподключение не требуется; один явный call.py сохраняет on-demand поведение.
+Для рабочего S2FM-цикла передавайте один owner UUID и держите одно соединение. Очередь встроена в worker/MoMask; вторая аренда не нужна. Установщик не обещает визуальную совместимость: перед первым роликом агент должен провести короткую пробу по FIRST_RUN_RU.md. Для record.py всё ещё нужен NVIDIA NVENC; монтаж можно выполнить CPU через `video_encoder=libx264`.
 
-## MoMask (необязателен)
+## Что не может пройти без пользователя
 
-В runtime включён wrapper `motion-generation/momask-local/generate.py`, но не окружение и веса. Клонируйте официальный MoMask в соседний `repo`, создайте `.venv` по upstream-зависимостям, установите официальные HumanML3D checkpoints в `repo/checkpoints/t2m` и CLIP ViT-B/32 в `weights/clip/ViT-B-32.pt`. wrapper `--check` перечисляет недостающие файлы без GPU. Исходный проверенный MoMask commit: `94a6636c9c463b7a9414c3401a6f1b67e6c51824`. Подберите PyTorch под драйвер/карту; не переносите CUDA wheels вслепую.
-
-Запишите installation_manifest.json с фактическими URL, версиями, хешами, результатом wrapper `--check` и отдельным smoke generation. Не копируйте прежний статус «installed» как свой результат. При генерации MCP сам использует очередь ресурсов; готовый BVH/JSON затем переносится в реальную сцену и проверяется рендером. Веса не включены; права на них/данные проверяются отдельно от MIT исходников. Для первого S2FM-теста используйте встроенную Sequence: она не требует MoMask, CMU или Blender.
-
-## Кодировщик
-
-Адаптер record.py использует NVIDIA h264_nvenc: для захвата требуется совместимая NVIDIA GPU/драйвер, либо отдельно адаптированный и проверенный код захвата. Для монтажа в edit JSON можно задать `"video_encoder": "libx264"` — CPU без NVENC. Значение по умолчанию — h264_nvenc. Маленький CPU smoke-тест не измеряет скорость итогового 1080×1920/60 ролика.
+Доступ/вход в Steam и установка самой игры, Windows UAC, CAPTCHA/лимит внешнего хостинга, а также неподдерживаемое оборудование или изменившийся ABI. Здесь установщик останавливается с конкретным результатом; не придумывает успех и не отключает защиту. Права на внешние SDK/данные/веса не заменяются MIT-лицензией нашего кода.

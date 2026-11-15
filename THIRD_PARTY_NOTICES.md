@@ -11,4 +11,6 @@ No Valve/Steam game or SDK binaries, VPK, scenes containing game resources, down
 - ToolSystem2_001 ABI reference: TVConstantine/S2FM_Mod_Pack, reshade/tool/rs_tool.cpp (BSD-3-Clause). Included bridge.c is the custom bridge implementation described in its source header, not the upstream tool binary. Preserve this provenance when building.
 - CMU motion capture: https://mocap.cs.cmu.edu/ — recordings not included; preserve attribution/terms when using. Other datasets and paid motion packs are not automatically covered.
 
-The repository owner's original code and skill documentation are licensed under MIT (see LICENSE). This grant does not relicense external dependencies, their source code or binaries, model weights, motion data, Valve assets or music. Preserve the upstream terms when obtaining them.
+The repository owner's original code and skill documentation are licensed under MIT (see LICENSE). This grant does not relicense external dependencies, their source code or binaries, model weights, motion data, Valve assets or music. The automatic installer downloads components from the locked upstream URLs and keeps their own notices. Preserve the upstream terms when obtaining them.
+
+The included assets/empty_scene.dmx.in is user-authored scene/shot/camera metadata derived from an empty editor project. It contains resource path strings, no embedded Valve models/textures/audio or private machine paths.

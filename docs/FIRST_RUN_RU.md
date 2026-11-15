@@ -2,6 +2,7 @@
 
 Проверки выполняются по порядку. Завершение одного этапа не подтверждает следующие.
 
+0. На новом ПК выполните `setup.ps1`; используйте фактические пути из `<Root>/machine.local.json` и результаты `<Root>/setup-report.json`. Пустой шаблон уже создаётся автоматически.
 1. `validate_package.py` + unit tests — целостность пакета и поведение переносчика/установщика/doctor. Не запускают игру/GPU.
 2. doctor с реальным конфигом — пути, файлы, версии и структура; недостающие компоненты дают exit 1. Опциональный MoMask проверяется только `--mode momask`. Команда не меняет машину и не запускает executable из конфига.
 3. Каталог S2FM MCP — корректный import MCP и реальные схемы, без запуска editor. Для реплеев — record.py без --record: реальная compatibility и demo preflight.
@@ -11,10 +12,10 @@
 
 | Проблема | Действие |
 |---|---|
-| Нет S2FM/SDK | Установить совместимый SDK отдельно; навык не заменяет движок |
+| Нет S2FM/SDK | Повторить `setup.ps1 -Features s2fm`; архив подгружается автоматически, возможны внешняя квота/UAC |
 | MCP import error | Проверить Python 3.12 venv и mcp==2.3.0; FastMCP 1.x не подстановка |
 | Worker не ready | Проверить DLL build/registration, Python 3.8/PySide2, addon, network probe, собственные логи и lease; не повторять launch вслепую |
-| Direct network block not effective | Проверить путь probe и SDK-scoped policy; не отключать проверку |
+| Direct network block not effective | Проверить путь probe и SDK-scoped policy; установщик выдаёт UAC для helper, не отключать проверку |
 | Изменения DMX не видны | Загрузить именно новую копию и подтвердить current document |
 | Анимация/FX сдвинуты | Вычислить raw→shot время и preroll, проверить начала/границы |
 | Выкрученные плечи/кисти | Проверить bind pose, оси shoulders/pelvis, clavicle/terminal-hand flags |

@@ -1,0 +1,4093 @@
+<!-- dmx encoding keyvalues2 4 format sfm_session 22 -->
+"DmElement"
+{
+	"id" "elementid" "aefd49eb-df03-4117-a46f-158b6c4197be"
+	"name" "string" "session"
+	"activeClip" "element" "9ed51d66-930c-4778-8850-0f737994364d"
+	"miscBin" "element_array" 
+	[
+	]
+	"cameraBin" "element_array" 
+	[
+	]
+	"clipBin" "element_array" 
+	[
+		"element" "9ed51d66-930c-4778-8850-0f737994364d"
+	]
+	"settings" "DmElement"
+	{
+		"id" "elementid" "1fb02234-71c1-4247-962b-3555a8377b42"
+		"name" "string" "sessionSettings"
+		"timeSelection" "DmeTimeSelection"
+		{
+			"id" "elementid" "77008d61-afc8-4996-8525-703085a777f1"
+			"name" "string" "timeSelection"
+			"enabled" "bool" "0"
+			"relative" "bool" "0"
+			"falloff_left" "time" "-214748.3647"
+			"falloff_right" "time" "214748.3647"
+			"hold_left" "time" "-214748.3647"
+			"hold_right" "time" "214748.3647"
+			"interpolator_left" "int" "6"
+			"interpolator_right" "int" "6"
+			"threshold" "float" "0.0005"
+			"resampleinterval" "time" "0.0100"
+			"recordingstate" "int" "3"
+		}
+
+		"graphEditorState" "DmeGraphEditorState"
+		{
+			"id" "elementid" "389d75ed-cb81-404e-98b7-5ae8a4d633b5"
+			"name" "string" "graphEditorState"
+			"displayGrid" "bool" "1"
+		}
+
+		"proceduralPresets" "DmeProceduralPresetSettings"
+		{
+			"id" "elementid" "a9fd4ba7-1277-4e08-968f-fce307f9078a"
+			"name" "string" "proceduralPresets"
+			"jitterscale" "float" "1"
+			"smoothscale" "float" "1"
+			"jitterscale_vector" "float" "2.5"
+			"smoothscale_vector" "float" "2.5"
+			"jitteriterations" "int" "5"
+			"smoothiterations" "int" "5"
+			"staggerinterval" "time" "0.0833"
+		}
+
+		"renderSettings" "DmElement"
+		{
+			"id" "elementid" "acef8bd9-f42c-4db1-ae5d-456972e62b0e"
+			"name" "string" "renderSettings"
+			"width" "int" "1280"
+			"height" "int" "720"
+			"frameRate" "float" "24"
+			"ambientOcclusionMode" "int" "1"
+			"showAmbientOcclusion" "int" "0"
+			"drawGameRenderablesMask" "int" "63"
+			"drawToolRenderablesMask" "int" "31"
+			"toneMapScale" "float" "1"
+			"globalLightShadowEnabled" "bool" "1"
+			"playbackClampFrameCount" "int" "5"
+			"ignoreAlphaFade" "bool" "0"
+			"ProgressiveRefinement" "DmElement"
+			{
+				"id" "elementid" "1d7e7c70-bd8b-4798-b770-0e8a8a54008a"
+				"name" "string" "ProgressiveRefinementSettings"
+				"on" "bool" "1"
+				"useDepthOfField" "bool" "1"
+				"overrideDepthOfFieldSamples" "bool" "0"
+				"overrideDepthOfFieldSamplesValue" "int" "64"
+				"useMotionBlur" "bool" "1"
+				"overrideMotionBlurSamples" "bool" "0"
+				"overrideMotionBlurSamplesValue" "int" "8"
+				"useAntialiasing" "bool" "1"
+				"overrideShutterSpeed" "bool" "0"
+				"overrideShutterSpeedValue" "float" "0.020833334"
+			}
+
+		}
+
+		"posterSettings" "DmElement"
+		{
+			"id" "elementid" "2b6694bc-7729-452f-96ad-effeb36c66cb"
+			"name" "string" "posterSettings"
+			"width" "int" "1920"
+			"height" "int" "1080"
+			"DPI" "int" "300"
+			"units" "int" "0"
+			"constrainAspect" "bool" "1"
+			"heightInPixels" "bool" "1"
+			"widthInPixels" "bool" "1"
+		}
+
+		"movieSettings" "DmElement"
+		{
+			"id" "elementid" "45dc49d7-88fb-43a9-97dd-ea9d3f6c4be3"
+			"name" "string" "movieSettings"
+			"videoTarget" "int" "6"
+			"audioTarget" "int" "2"
+			"stereoscopic" "bool" "0"
+			"stereoSingleFile" "bool" "0"
+			"clearDecals" "bool" "0"
+			"width" "int" "1280"
+			"height" "int" "720"
+			"filename" "string" ""
+		}
+
+		"sharedPresetGroupSettings" "DmElement"
+		{
+			"id" "elementid" "c776ea0e-eac1-45d7-bc36-2d5dadbb4a65"
+			"name" "string" "sharedPresetGroupSettings"
+			"presetGroupInfos" "element_array" 
+			[
+				
+			]
+		}
+
+	}
+
+}
+
+"DmeFilmClip"
+{
+	"id" "elementid" "9ed51d66-930c-4778-8850-0f737994364d"
+	"name" "string" "deadlock_animation_check"
+	"timeFrame" "DmeTimeFrame"
+	{
+		"id" "elementid" "1deff76c-0e1d-4996-a241-5ff849ce3a2a"
+		"start" "time" "0.0000"
+		"duration" "time" "3.0000"
+		"offset" "time" "0.0000"
+		"scale" "float" "1"
+	}
+
+	"color" "color" "0 0 0 0"
+	"text" "string" ""
+	"mute" "bool" "0"
+	"trackGroups" "element_array" 
+	[
+		"DmeTrackGroup"
+		{
+			"id" "elementid" "daa00ab6-ac5d-4129-abec-17be975b83c8"
+			"name" "string" "Sound"
+			"tracks" "element_array" 
+			[
+				"DmeTrack"
+				{
+					"id" "elementid" "5929bf8a-5826-4b4a-8be7-059add2a3843"
+					"name" "string" "Dialog"
+					"children" "element_array" 
+					[
+					]
+					"collapsed" "bool" "0"
+					"mute" "bool" "0"
+					"synched" "bool" "1"
+					"clipType" "int" "1"
+					"volume" "float" "1"
+					"displayScale" "float" "1"
+				},
+				"DmeTrack"
+				{
+					"id" "elementid" "f2162c32-acaf-4c70-bbe1-71155c10204d"
+					"name" "string" "Music"
+					"children" "element_array" 
+					[
+					]
+					"collapsed" "bool" "0"
+					"mute" "bool" "0"
+					"synched" "bool" "1"
+					"clipType" "int" "1"
+					"volume" "float" "1"
+					"displayScale" "float" "1"
+				},
+				"DmeTrack"
+				{
+					"id" "elementid" "8a373b87-52c9-48fa-98dd-89eb438c21f1"
+					"name" "string" "Effects"
+					"children" "element_array" 
+					[
+					]
+					"collapsed" "bool" "0"
+					"mute" "bool" "0"
+					"synched" "bool" "1"
+					"clipType" "int" "1"
+					"volume" "float" "1"
+					"displayScale" "float" "1"
+				}
+			]
+			"visible" "bool" "1"
+			"mute" "bool" "0"
+			"displayScale" "float" "1"
+			"minimized" "bool" "0"
+			"volume" "float" "1"
+			"forcemultitrack" "bool" "0"
+		},
+		"DmeTrackGroup"
+		{
+			"id" "elementid" "5bd838b2-a699-4631-a00b-10d9c4a7e180"
+			"name" "string" "Overlay"
+			"tracks" "element_array" 
+			[
+				"DmeTrack"
+				{
+					"id" "elementid" "9f4475bf-95ee-4e92-a3ef-80e280010e83"
+					"name" "string" "Effects"
+					"children" "element_array" 
+					[
+					]
+					"collapsed" "bool" "0"
+					"mute" "bool" "0"
+					"synched" "bool" "1"
+					"clipType" "int" "2"
+					"volume" "float" "1"
+					"displayScale" "float" "1"
+				}
+			]
+			"visible" "bool" "1"
+			"mute" "bool" "0"
+			"displayScale" "float" "1"
+			"minimized" "bool" "0"
+			"volume" "float" "1"
+			"forcemultitrack" "bool" "0"
+		}
+	]
+	"displayScale" "float" "1"
+	"mapname" "string" "maps/dl_midtown.vmap"
+	"camera" "element" ""
+	"scene" "element" ""
+	"globalState" "element" ""
+	"fadeIn" "time" "0.0000"
+	"fadeOut" "time" "0.0000"
+	"backgroundColor" "color" "64 64 64 255"
+	"backgroundFXClip" "element" ""
+	"operators" "element_array" 
+	[
+	]
+	"animationSets" "element_array" 
+	[
+	]
+	"bookmarkSets" "element_array" 
+	[
+		"DmeBookmarkSet"
+		{
+			"id" "elementid" "48ac9595-28ad-439c-90b5-83896de945f7"
+			"name" "string" "Default Set"
+			"bookmarks" "element_array" 
+			[
+			]
+		}
+	]
+	"activeBookmarkSet" "int" "0"
+	"subClipTrackGroup" "DmeTrackGroup"
+	{
+		"id" "elementid" "260b3ed5-e5f9-42fd-bda2-50929168af2e"
+		"name" "string" "subClipTrackGroup"
+		"tracks" "element_array" 
+		[
+			"DmeTrack"
+			{
+				"id" "elementid" "33880236-1856-4ceb-b8a3-7c3cd1c27751"
+				"name" "string" "Film"
+				"children" "element_array" 
+				[
+					"DmeFilmClip"
+					{
+						"id" "elementid" "6b1bb3eb-4afa-42d3-9f71-d8530b72b0d4"
+						"name" "string" "shot1"
+						"timeFrame" "DmeTimeFrame"
+						{
+							"id" "elementid" "58ec5bf5-fe54-47ed-8b70-0a63faf5d9e6"
+							"start" "time" "0.0000"
+							"duration" "time" "3.0000"
+							"offset" "time" "0.0000"
+							"scale" "float" "1"
+						}
+
+						"color" "color" "0 0 0 0"
+						"text" "string" ""
+						"mute" "bool" "0"
+						"trackGroups" "element_array" 
+						[
+							"DmeTrackGroup"
+							{
+								"id" "elementid" "9c2e1237-bd7d-47fa-b1a8-e343cec45e87"
+								"name" "string" "channelTrackGroup"
+								"tracks" "element_array" 
+								[
+									"DmeTrack"
+									{
+										"id" "elementid" "4faee3f5-13d1-444e-a5d0-9aa6d7e40842"
+										"name" "string" "animSetEditorChannels"
+										"children" "element_array" 
+										[
+											"DmeChannelsClip"
+											{
+												"id" "elementid" "56d732fa-90f8-446c-8fa9-0efa7a06a202"
+												"name" "string" "scene_root"
+												"timeFrame" "DmeTimeFrame"
+												{
+													"id" "elementid" "96546f68-542a-4423-a3b5-e2e2e18bbd05"
+													"start" "time" "-5.0000"
+													"duration" "time" "70.0000"
+													"offset" "time" "0.0000"
+													"scale" "float" "1"
+												}
+
+												"color" "color" "0 0 0 0"
+												"text" "string" ""
+												"mute" "bool" "0"
+												"trackGroups" "element_array" 
+												[
+												]
+												"displayScale" "float" "1"
+												"channels" "element_array" 
+												[
+													
+												]
+											}
+										]
+										"collapsed" "bool" "0"
+										"mute" "bool" "0"
+										"synched" "bool" "1"
+										"clipType" "int" "0"
+										"volume" "float" "1"
+										"displayScale" "float" "1"
+									}
+								]
+								"visible" "bool" "1"
+								"mute" "bool" "0"
+								"displayScale" "float" "1"
+								"minimized" "bool" "0"
+								"volume" "float" "1"
+								"forcemultitrack" "bool" "0"
+							}
+						]
+						"displayScale" "float" "1"
+						"mapname" "string" ""
+						"camera" "DmeCamera"
+						{
+							"id" "elementid" "8b76c591-b9fb-48f3-a91d-da9ad9285e98"
+							"name" "string" "camera1"
+							"transform" "DmeTransform"
+							{
+								"id" "elementid" "e6d17227-1fad-4c07-a58c-ba8dbd6281d5"
+								"position" "vector3" "-500 -500 500"
+								"orientation" "quaternion" "-0.1159168854 0.2798481286 0.3647051752 0.8804762363"
+							}
+
+							"shape" "element" ""
+							"visible" "bool" "1"
+							"children" "element_array" 
+							[
+							]
+							"fieldOfView" "float" "65"
+							"znear" "float" "12"
+							"zfar" "float" "24000"
+							"micDistance" "float" "0"
+							"eyeOffset" "float" "0"
+							"focalDistance" "float" "72"
+							"aperture" "float" "0.200000003"
+							"shutterSpeed" "time" "0.0208"
+							"toneMapScale" "float" "1"
+							"SSAOBias" "float" "0.5"
+							"SSAOStrength" "float" "2"
+							"SSAORadius" "float" "30"
+							"depthOfFieldSamples" "int" "64"
+							"motionBlurSamples" "int" "8"
+						}
+
+						"scene" "DmeDag"
+						{
+							"id" "elementid" "5125c7e9-bc1b-4f7c-8b29-8d1effc711e1"
+							"name" "string" "scene"
+							"transform" "DmeTransform"
+							{
+								"id" "elementid" "39e81d0b-0d56-4462-bca8-964eaa0aaa90"
+								"position" "vector3" "0 0 0"
+								"orientation" "quaternion" "0 0 0 1"
+							}
+
+							"shape" "element" ""
+							"visible" "bool" "1"
+							"children" "element_array" 
+							[
+								"DmeDag"
+								{
+									"id" "elementid" "42e56153-4eac-4d87-bdb7-a20674b63baa"
+									"name" "string" "scene_root"
+									"transform" "DmeTransform"
+									{
+										"id" "elementid" "a78db7a7-747a-4140-bcbc-7cb01cd726e3"
+										"position" "vector3" "0 0 0"
+										"orientation" "quaternion" "0 0 0 1"
+									}
+
+									"shape" "element" ""
+									"visible" "bool" "1"
+									"children" "element_array" 
+									[
+										
+									]
+								}
+							]
+						}
+
+						"globalState" "element" ""
+						"fadeIn" "time" "0.0000"
+						"fadeOut" "time" "0.0000"
+						"backgroundColor" "color" "64 64 64 255"
+						"backgroundFXClip" "element" ""
+						"operators" "element_array" 
+						[
+						]
+						"animationSets" "element_array" 
+						[
+							
+						]
+						"bookmarkSets" "element_array" 
+						[
+							"DmeBookmarkSet"
+							{
+								"id" "elementid" "10d9acf1-cdaa-409c-b1bf-ef8b7088ead9"
+								"name" "string" "Default Set"
+								"bookmarks" "element_array" 
+								[
+								]
+							}
+						]
+						"activeBookmarkSet" "int" "0"
+						"subClipTrackGroup" "element" ""
+						"volume" "float" "1"
+						"concommands" "string_array" 
+						[
+						]
+						"convars" "string_array" 
+						[
+						]
+					}
+				]
+				"collapsed" "bool" "0"
+				"mute" "bool" "0"
+				"synched" "bool" "1"
+				"clipType" "int" "3"
+				"volume" "float" "1"
+				"displayScale" "float" "1"
+			}
+		]
+		"visible" "bool" "1"
+		"mute" "bool" "0"
+		"displayScale" "float" "1"
+		"minimized" "bool" "0"
+		"volume" "float" "1"
+		"forcemultitrack" "bool" "0"
+	}
+
+	"volume" "float" "1"
+	"concommands" "string_array" 
+	[
+	]
+	"convars" "string_array" 
+	[
+	]
+	"worldLayerVisibility" "DmElement"
+	{
+		"id" "elementid" "e44c0ad0-73c5-45bb-9779-31d8e74a089b"
+		"name" "string" "worldLayerVisibility"
+		"showcase_trees" "bool" "0"
+	}
+
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

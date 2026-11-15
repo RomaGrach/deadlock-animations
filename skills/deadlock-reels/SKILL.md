@@ -29,6 +29,10 @@ When the user requests full AFK coverage, count disconnects as AFK and merge ove
 
 For event-by-event reactions, make a cue list before generation and assign a different original image to every cue when requested. Check the final number of unique images against the cue list and verify each full hold in frames, including cues near edit boundaries. If the user requests kill-sized inserts across categories, use the same large composition for misses, AFK and disconnects, keep the counters readable, and preview a representative clip for each category.
 
+## Automatic first-machine setup
+
+Read `references/installation.local.json` if it exists: it points to this computer's installed config, repository and runtime. Otherwise locate the accompanying plugin repository and run its `setup.ps1` from Windows PowerShell. `setup.ps1 -Features all -Agent none` prepares dependencies for an already installed plugin; a source-clone user can choose `-Agent codex`, `claude` or `both`. Missing dependencies are downloaded from the locked upstream sources; do not invent installation commands or reuse old paths. Steam/Deadlock account access and Windows UAC remain interactive. Read [setup](references/setup.md) for the exact command and verification.
+
 ## Portable setup
 
 Read [references/setup.md](references/setup.md) first on a new machine. Use the absolute config path supplied by the user, never old local paths. The recorder is pinned to Dolly v0.7.22-beta private APIs; a different release needs adapter validation. For staged animation use s2fm-deadlock.

@@ -5,6 +5,10 @@ description: Build Deadlock scenes in S2FM through a local MCP, use heroes, moca
 
 # S2FM and Deadlock
 
+## Automatic first-machine setup
+
+Read `references/installation.local.json` if it exists: it points to this computer's installed config, repository and runtime. Otherwise locate the accompanying plugin repository and run its `setup.ps1` from Windows PowerShell. `setup.ps1 -Features all -Agent none` prepares dependencies for an already installed plugin; a source-clone user can choose `-Agent codex`, `claude` or `both`. Missing dependencies are downloaded from the locked upstream sources; do not invent installation commands or reuse old paths. Steam/Deadlock account access and Windows UAC remain interactive. Read [setup](references/setup.md) for the exact command and verification.
+
 On a new computer read [setup](references/setup.md) first. Obtain the user's machine-config path and locate its runtime_root/s2fm-file-mcp. This skill needs the accompanying runtime source package and a compatible separately installed SDK; do not assume a tool exists because a past report named it. Read the current bridge schemas before choosing arguments.
 
 Use a callable native MCP when available. Otherwise use the configured bridge Python and call.py; no --tool lists schemas, --calls-file keeps a compound lifecycle in one connection. Read actual results and errors.

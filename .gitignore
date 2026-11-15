@@ -2,6 +2,9 @@ __pycache__/
 *.pyc
 .venv/
 config/machine.local.json
+**/installation.local.json
+machine.local.json
+setup-report.json
 runtime/
 work/
 *.log
