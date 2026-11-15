@@ -1,0 +1,79 @@
+"""Analytic two-bone IK baked into actual SFM transform channels."""
+from __future__ import annotations
+import math
+from skeleton_pose import SkeletonScene, vadd, vsub, vmul, vdot, vlen, vnorm, qmul, qinv, qnorm, qrotate, qbetween, qslerp
+
+
+def solve_two_bone(root, joint, end, target, pole):
+    """Solve positions with fixed segment lengths and a world/model-parent pole.
+
+    Returns elbow position, reachable end, and whether the target was clamped.
+    A collinear pole and zero-length segments are rejected explicitly.
+    """
+    first=vsub(joint,root);second=vsub(end,joint);a=vlen(first);b=vlen(second)
+    if a<1e-6 or b<1e-6:raise ValueError('IK chain contains a zero-length segment')
+    delta=vsub(target,root);distance=vlen(delta)
+    if distance<1e-8:raise ValueError('Target coincides with root; direction is undefined')
+    direction=vmul(delta,1/distance)
+    low=abs(a-b);high=a+b
+    # At exactly folded/extended the bend direction becomes numerically singular.
+    epsilon=max(1e-7,(a+b)*1e-8)
+    solved=max(low+epsilon,min(high-epsilon,distance))
+    if solved<=0 or high-low<2*epsilon:raise ValueError('Degenerate IK lengths')
+    pole_vector=vsub(pole,root);projected=vsub(pole_vector,vmul(direction,vdot(pole_vector,direction)))
+    if vlen(projected)<1e-7:raise ValueError('Pole is collinear with root-to-target direction')
+    bend=vnorm(projected)
+    axial=(a*a+solved*solved-b*b)/(2*solved)
+    radial=math.sqrt(max(0,a*a-axial*axial))
+    new_joint=vadd(root,vadd(vmul(direction,axial),vmul(bend,radial)))
+    new_end=vadd(root,vmul(direction,solved))
+    return new_joint,new_end,{'upper_length':a,'lower_length':b,'target_distance':distance,'reachable_distance':solved,'clamped':abs(solved-distance)>1e-7}
+
+
+def solve_ik(text,model,chain,target,pole,raw_times,weight=1.0,space='world'):
+    """Bake a three-bone direct-parent chain toward target and pole coordinates.
+
+    chain=[upper,lower,end] accepts exact bone names or UUIDs. The two driven
+    local orientation channels are baked; positions and other bones are not
+    edited. target/pole are 3-vectors or per-time lists of 3-vectors in the chosen space.
+    Sampling between source keys is linear/SLERP, not live engine evaluation.
+    """
+    if not isinstance(chain,list) or len(chain)!=3:raise ValueError('chain must list upper, lower and end bones')
+    def point_series(value,label):
+        if not isinstance(value,(list,tuple)) or not value:raise ValueError('Invalid '+label)
+        points=value if isinstance(value[0],(list,tuple)) else [value]*len(raw_times)
+        if len(points)!=len(raw_times):raise ValueError(label+' points must match raw_times')
+        for point in points:
+            if len(point)!=3 or any(not isinstance(x,(float,int)) or isinstance(x,bool) or not math.isfinite(x) or abs(x)>1e7 for x in point):raise ValueError('Invalid '+label)
+        return points
+    if not isinstance(weight,(int,float)) or isinstance(weight,bool) or not math.isfinite(weight) or not 0<=weight<=1:raise ValueError('weight must be 0..1')
+    if space not in ('world','model_parent'):raise ValueError('space must be world or model_parent')
+    if not isinstance(raw_times,list) or not raw_times or len(raw_times)>1024:raise ValueError('Provide 1..1024 raw times')
+    if any(not isinstance(t,(float,int)) or isinstance(t,bool) or not math.isfinite(t) or abs(t)>86400 for t in raw_times):raise ValueError('Invalid raw time')
+    if any(round(a*10000)>=round(b*10000) for a,b in zip(raw_times,raw_times[1:])):raise ValueError('raw_times must increase at DMX time precision')
+    targets=point_series(target,'target');poles=point_series(pole,'pole')
+    rig=SkeletonScene(text,model);upper,lower,end=[rig.resolve_bone(x) for x in chain]
+    if len({upper,lower,end})!=3 or rig.bones[lower]['parent']!=upper or rig.bones[end]['parent']!=lower:
+        raise ValueError('IK chain must be three distinct direct parent-child bones')
+    timing=rig.validate_compatible_timeframes([upper,lower,end])
+    samples_upper=[];samples_lower=[];details=[]
+    sample=rig.sample_world if space=='world' else rig.sample_model_parent
+    for t,target_point,pole_point in zip(raw_times,targets,poles):
+        p0,q0=sample(upper,t);p1,q1=sample(lower,t);p2,q2=sample(end,t)
+        local_upper=rig.sample_local(upper,t)[1];local_lower=rig.sample_local(lower,t)[1]
+        elbow,wrist,info=solve_two_bone(p0,p1,p2,target_point,pole_point)
+        upper_delta=qbetween(vsub(p1,p0),vsub(elbow,p0))
+        upper_world=qnorm(qmul(upper_delta,q0))
+        parent_world=qnorm(qmul(q0,qinv(local_upper)))
+        solved_upper=qnorm(qmul(qinv(parent_world),upper_world))
+        lower_pre=qnorm(qmul(upper_world,local_lower))
+        lower_delta=qbetween(qrotate(upper_delta,vsub(p2,p1)),vsub(wrist,elbow))
+        solved_lower=qnorm(qmul(qinv(upper_world),qnorm(qmul(lower_delta,lower_pre))))
+        samples_upper.append((t,None,qslerp(local_upper,solved_upper,weight)))
+        samples_lower.append((t,None,qslerp(local_lower,solved_lower,weight)))
+        details.append({'raw_time':t,'target':list(target_point),'solved_joint':elbow,'solved_end':wrist,'solution_scope':'full_weight_analytic_before_weight_blending',**info})
+    edited,write=rig.write_channels({upper:samples_upper,lower:samples_lower})
+    return edited,{'model_id':rig.model_id,'model':rig.model_name,'chain':[{'id':x,'name':rig.bones[x]['name']} for x in (upper,lower,end)],
+                   'space':space,'weight':weight,'samples':details,'timeframe':timing,'bake':write,
+                   'segment_lengths_preserved':True,'outside_interval_keys_preserved':True,'live_ik_controller':False,
+                   'limitations':'FK sampling uses linear positions and quaternion SLERP, not live S2FM interpolation or procedural-bone evaluation.'}

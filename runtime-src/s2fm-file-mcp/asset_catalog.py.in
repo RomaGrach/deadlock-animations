@@ -1,0 +1,317 @@
+"""Search installed hero model entries and inspect decoded skeletons/animations.
+
+Sequences and clips are different Source 2 structures. Listing either does not
+prove that a sequence can be baked or played by the editor.
+"""
+import json
+import re
+import tempfile
+from pathlib import Path
+import source2_assets as source
+
+
+def search_models(query='', limit=100, vpk=source.DEFAULT_VPK, vrf=source.DEFAULT_VRF):
+    if not isinstance(query, str) or len(query) > 200:
+        raise ValueError('Invalid query')
+    if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 1000:
+        raise ValueError('Limit must be between 1 and 1000')
+    matches = [entry for entry in source.list_models(vpk, vrf) if query.casefold() in entry['resource'].casefold()]
+    return {'matches': matches[:limit], 'total': len(matches), 'truncated': len(matches) > limit,
+            'scope': 'Main VPK and addon VPK files; includes parts and prefabs. Archive precedence is not resolved.'}
+
+
+def _array(lines, name):
+    state = 0
+    values = []
+    found = False
+    for line in lines:
+        stripped = line.strip()
+        if not state and stripped.startswith(name + ' ='):
+            found = True
+            state = 1
+            if '[' in stripped and ']' in stripped:
+                return values
+        elif state == 1 and stripped.startswith('['):
+            state = 2
+            if ']' in stripped:
+                return values
+        elif state == 2:
+            if stripped.startswith(']'):
+                return values
+            m = re.fullmatch(r'"((?:[^"\\]|\\.)*)",?', stripped)
+            if m:
+                values.append(json.loads('"' + m.group(1) + '"'))
+            elif stripped:
+                raise ValueError('Unexpected %s array entry: %s' % (name, stripped[:120]))
+    if found:
+        raise ValueError('Incomplete %s array' % name)
+    return None
+
+
+def _clips(lines):
+    clips = []
+    active = False
+    current = None
+    saw_block = False
+    for line in lines:
+        if '--- Data for block "ANIM" ---' in line:
+            saw_block = True
+        if line.strip() == 'm_animArray =':
+            active = True
+            continue
+        if not active:
+            continue
+        # Top-level animation objects have three tabs for their m_name.
+        m = re.match(r'^\t{3}m_name = (".*")$', line)
+        if m:
+            if current is not None:
+                clips.append(current)
+            current = {'name': json.loads(m.group(1))}
+            continue
+        if current is None:
+            continue
+        m = re.match(r'^\t{3}fps = ([0-9.eE+-]+)$', line)
+        if m:
+            current['fps'] = float(m.group(1))
+        m = re.match(r'^\t{4}m_nFrames = (\d+)$', line)
+        if m:
+            current['frames'] = int(m.group(1))
+        m = re.match(r'^\t{4}(m_bLooping|m_bDelta|m_bHidden) = (true|false)$', line)
+        if m:
+            current[m.group(1)[3:].lower()] = m.group(2) == 'true'
+    if current is not None:
+        clips.append(current)
+    return (clips if active else None), saw_block
+
+
+def _inspect_model_uncached(resource, vpk=source.DEFAULT_VPK, vrf=source.DEFAULT_VRF):
+    if isinstance(resource,str) and resource.endswith('.vmdl'):
+        resource += '_c'
+    with tempfile.TemporaryDirectory(prefix='s2model_') as tmp:
+        path = Path(tmp) / 'model.vmdl_c'
+        provenance = source.extract_model(resource, path, vpk, vrf)
+        data = list(source.block_lines(path, 'DATA', vrf))
+        bones = _array(iter(data), 'm_boneName')
+        dependencies = sorted(set(re.findall(r'(?:models|animgraphs)/[A-Za-z0-9_./+\-]+\.(?:vnmgraph|vnmskel|vnmclip|vanim|vagrp|vseq|vmdl)', '\n'.join(data))))
+        sequences = _array(source.block_lines(path, 'ASEQ', vrf), 'm_localSequenceNameArray')
+        clips, anim_block = _clips(source.block_lines(path, 'ANIM', vrf))
+        return {'provenance': provenance, 'decoder': source.decoder_version(vrf), 'bones': bones, 'sequences': sequences, 'clips': clips, 'declared_animation_dependencies': dependencies,
+                'availability': {'bones_decoded': bones is not None, 'sequences_decoded': sequences is not None,
+                                 'clips_decoded': clips is not None, 'embedded_anim_block': anim_block},
+                'note': 'Dependencies are references, not verified loaded. Embedded metadata only; external animation groups and editor playback are not resolved.'}
+
+
+def inspect_model(resource, vpk=source.DEFAULT_VPK, vrf=source.DEFAULT_VRF):
+    """Inspect embedded data, caching only verified model metadata by archive fingerprint."""
+    import hashlib,os,uuid
+    if isinstance(resource,str) and resource.endswith('.vmdl'):resource += '_c'
+    resource=source.validate_resource(resource)
+    archive=Path(vpk).absolute()
+    candidates=source.list_models(archive,vrf,include_addons=False)
+    entry=next((r for r in candidates if r['resource']==resource),None)
+    if entry is None:raise ValueError('Model not found in selected VPK')
+    info={'schema':1,'vpk':str(archive),'size':archive.stat().st_size,
+          'mtime_ns':archive.stat().st_mtime_ns,'resource':resource,'crc32':entry['crc32'],
+          'model_size':entry['size'],'decoder':source.decoder_version(vrf)}
+    key=hashlib.sha256(json.dumps(info,sort_keys=True).encode('utf-8')).hexdigest()
+    directory=Path(__file__).absolute().parent/'cache'/'model_metadata'
+    directory.mkdir(parents=True,exist_ok=True)
+    path=directory/(key+'.json')
+    if path.is_file() and path.stat().st_size <= 8*1024*1024:
+        try:
+            cached=json.loads(path.read_text(encoding='utf-8'))
+            if cached.get('fingerprint')==info and isinstance(cached.get('result'),dict):
+                result=cached['result']
+                result['cache']={'hit':True,'crc_verified_at_decode':True}
+                return result
+        except (ValueError,OSError):pass
+    result=_inspect_model_uncached(resource,archive,vrf)
+    if archive.stat().st_size!=info['size'] or archive.stat().st_mtime_ns!=info['mtime_ns']:
+        raise RuntimeError('Archive manifest changed during model inspection; retry')
+    payload=json.dumps({'fingerprint':info,'result':result},ensure_ascii=False,separators=(',',':'))
+    if len(payload.encode('utf-8'))<=8*1024*1024:
+        temp=directory/(key+'.'+uuid.uuid4().hex+'.tmp')
+        try:
+            temp.write_text(payload,encoding='utf-8')
+            os.replace(temp,path)
+        finally:temp.unlink(missing_ok=True)
+    result['cache']={'hit':False,'crc_verified_at_decode':True}
+    return result
+
+def hero_definitions(vpk=source.DEFAULT_VPK, vrf=source.DEFAULT_VRF):
+    """Read hero records from installed scripts/heroes.vdata_c and validate model existence."""
+    with tempfile.TemporaryDirectory(prefix='s2heroes_') as tmp:
+        path = Path(tmp) / 'heroes.vdata_c'
+        source._run([vrf, '-i', vpk, '-f', 'scripts/heroes.vdata_c', '-o', path])
+        if not path.is_file():
+            raise RuntimeError('Hero definitions missing from VPK')
+        records = []
+        current = None
+        for line in source.block_lines(path, 'DATA', vrf):
+            m = re.fullmatch(r'\thero_([a-zA-Z0-9_]+) =\s*', line)
+            if m:
+                if current:
+                    records.append(current)
+                current = {'id': 'hero_' + m.group(1)}
+            if current is None:
+                continue
+            m = re.fullmatch(r'\t\tm_strModelName = resource_name:"([^"]+)"', line)
+            if m:
+                current['model'] = m.group(1)
+            m = re.fullmatch(r'\t\t(m_bDisabled|m_bInDevelopment|m_bNeedsTesting|m_bLimitedTesting) = (true|false)', line)
+            if m:
+                current[m.group(1)] = m.group(2) == 'true'
+            m = re.fullmatch(r'\t\tm_HeroID = (\d+)', line)
+            if m:
+                current['hero_id'] = int(m.group(1))
+            m = re.fullmatch(r'\t\tm_eHeroDevelopmentState = "([^"]+)"', line)
+            if m:
+                current['development_state'] = m.group(1)
+        if current:
+            records.append(current)
+        if not records:
+            raise RuntimeError('Could not decode hero definitions')
+        models = {}
+        for item in source.list_models(vpk, vrf):
+            models.setdefault(item['model'], []).append(item)
+        for record in records:
+            model = record.get('model')
+            record['model_installed'] = model in models
+            if model in models:
+                record['candidates'] = models[model]
+        return {'heroes': records, 'source': {'vpk': str(Path(vpk).absolute()), 'resource': 'scripts/heroes.vdata_c'},
+                'note': 'Definition flags describe packaged data; they do not establish current matchmaking availability.'}
+
+def export_clip_gltf(resource, clip, output_directory, vpk=source.DEFAULT_VPK, vrf=source.DEFAULT_VRF):
+    """Export one confirmed embedded animation as glTF; the result uses glTF coordinates.
+
+    Callers must not apply those transforms to Source 2 bones without conversion.
+    Output is restricted to a new directory in the project; no existing file is overwritten.
+    """
+    if not isinstance(clip, str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,128}', clip):
+        raise ValueError('Invalid animation name')
+    info = inspect_model(resource, vpk, vrf)
+    if clip not in [item['name'] for item in (info['clips'] or [])]:
+        raise ValueError('Animation is not a decoded embedded clip for this model')
+    root = Path(r'@RUNTIME@').resolve() 
+    output = Path(output_directory).resolve()
+    if not output.is_relative_to(root) or output == root or output.exists():
+        raise ValueError('Output must be a new directory inside the project')
+    gameinfo = Path(vpk).absolute().parent / 'gameinfo.gi'
+    if not gameinfo.is_file():
+        raise FileNotFoundError('gameinfo.gi required for dependency resolution')
+    output.mkdir(parents=True)
+    with tempfile.TemporaryDirectory(prefix='s2export_') as tmp:
+        model = Path(tmp) / 'model.vmdl_c'
+        source.extract_model(resource, model, vpk, vrf)
+        target = output / 'model.gltf'
+        log = source._run([vrf, '-i', model, '-o', target, '-d', '--gltf_export_format', 'gltf',
+                           '--gltf_export_animations', '--gltf_animation_list', clip, '--game', gameinfo], timeout=180)
+    if not target.is_file():
+        raise RuntimeError('VRF produced no glTF; inspect output directory and decoder log')
+    with target.open(encoding='utf-8') as f:
+        result = json.load(f)
+    animations = [a for a in result.get('animations', []) if a.get('name') == clip]
+    if len(animations) != 1 or not animations[0].get('channels'):
+        raise RuntimeError('VRF did not produce the requested animation channels')
+    return {'gltf': str(target), 'clip': clip, 'channels': len(animations[0]['channels']),
+            'decoder': info['decoder'], 'provenance': info['provenance'],
+            'decoder_warnings': [line for line in log.splitlines() if 'failed' in line.lower() or 'warning' in line.lower()],
+            'coordinate_system': 'glTF', 'note': 'Transform conversion and Source 2 editor playback are not verified.'}
+
+
+_RESOURCE_KINDS = {
+    'all': None, 'model': 'model', 'models': 'model', 'prop': 'model', 'props': 'model',
+    'particle': 'particle', 'particles': 'particle', 'material': 'material', 'materials': 'material',
+    'sound': 'sound', 'sounds': 'sound', 'soundevents': 'sound',
+    'animation': 'animation', 'animations': 'animation',
+}
+_CACHE_DIR=Path(__file__).absolute().parent/'cache'/'resources'
+
+def _limits(query,limit,offset):
+    if not isinstance(query,str) or len(query)>200 or '\0' in query:
+        raise ValueError('Query must be text up to 200 characters')
+    if not isinstance(limit,int) or isinstance(limit,bool) or not 1<=limit<=200:
+        raise ValueError('Limit must be 1..200')
+    if not isinstance(offset,int) or isinstance(offset,bool) or not 0<=offset<=1_000_000:
+        raise ValueError('Offset must be 0..1000000')
+
+def _manifest_index(vpk,vrf):
+    """Build a transactional, disk-backed index once per manifest/version fingerprint."""
+    import hashlib,os,sqlite3,uuid
+    from contextlib import closing
+    archives=source.archives(vpk)
+    version=source.decoder_version(vrf)
+    stamps=[{'path':str(p),'size':p.stat().st_size,'mtime_ns':p.stat().st_mtime_ns} for p in archives]
+    identity={'schema':1,'decoder':version,'archives':stamps}
+    key=hashlib.sha256(json.dumps(identity,sort_keys=True).encode('utf-8')).hexdigest()
+    _CACHE_DIR.mkdir(parents=True,exist_ok=True)
+    index=_CACHE_DIR/(key+'.sqlite3')
+    if not index.is_file():
+        temp=_CACHE_DIR/(key+'.'+uuid.uuid4().hex+'.tmp')
+        try:
+            with closing(sqlite3.connect(temp)) as db:
+                db.execute('CREATE TABLE entries (kind TEXT NOT NULL,resource TEXT NOT NULL,asset TEXT NOT NULL,crc32 TEXT NOT NULL,size INTEGER NOT NULL,vpk TEXT NOT NULL)')
+                batch=[]
+                for archive in archives:
+                    for item in source.iter_manifest(archive,vrf):
+                        batch.append(tuple(item[k] for k in ('kind','resource','asset','crc32','size','vpk')))
+                        if len(batch)>=1000:
+                            db.executemany('INSERT INTO entries VALUES (?,?,?,?,?,?)',batch);batch.clear()
+                    if batch:
+                        db.executemany('INSERT INTO entries VALUES (?,?,?,?,?,?)',batch);batch.clear()
+                current=[{'path':str(p),'size':p.stat().st_size,'mtime_ns':p.stat().st_mtime_ns} for p in archives]
+                if current!=stamps:raise RuntimeError('Archive manifest changed during indexing; retry')
+                db.execute('CREATE INDEX entry_kind ON entries(kind)')
+                db.execute('CREATE TABLE meta (identity TEXT NOT NULL)')
+                db.execute('INSERT INTO meta VALUES (?)',(json.dumps(identity,sort_keys=True),))
+                db.commit()
+            try:os.replace(temp,index)
+            except OSError:
+                if not index.is_file():raise
+        finally:
+            temp.unlink(missing_ok=True)
+    return index,identity
+
+def find_resources(kind='all',query='',limit=50,offset=0,vpk=source.DEFAULT_VPK,vrf=source.DEFAULT_VRF):
+    """Search VPK filenames and return provenance; no asset is loaded by the engine."""
+    import sqlite3
+    from contextlib import closing
+    _limits(query,limit,offset)
+    if not isinstance(kind,str) or kind.casefold() not in _RESOURCE_KINDS:
+        raise ValueError('Kind must be all, model, particle, material, sound or animation')
+    normalized=_RESOURCE_KINDS[kind.casefold()]
+    index,identity=_manifest_index(vpk,vrf)
+    pattern='%'+query.replace('\\','\\\\').replace('%','\\%').replace('_','\\_')+'%'
+    where="resource LIKE ? ESCAPE '\\'"; args=[pattern]
+    if normalized:
+        where+=' AND kind = ?';args.append(normalized)
+    with closing(sqlite3.connect(index.as_uri()+'?mode=ro',uri=True)) as db:
+        total=db.execute('SELECT COUNT(*) FROM entries WHERE '+where,args).fetchone()[0]
+        rows=db.execute('SELECT kind,resource,asset,crc32,size,vpk FROM entries WHERE '+where+' ORDER BY resource,vpk LIMIT ? OFFSET ?',args+[limit,offset]).fetchall()
+    keys=('kind','resource','asset','crc32','size','vpk')
+    return {'matches':[dict(zip(keys,row)) for row in rows], 'total':total,'offset':offset,'limit':limit,
+            'truncated':offset+len(rows)<total,'match_type':'vpk_filename_metadata','runtime_verified':False,
+            'decoder':identity['decoder'],'archives':identity['archives'],
+            'note':'Archive order or runtime visibility has not been verified; matching files may be dependencies or components.'}
+
+def find_maps(query='',limit=50,offset=0,maps_dir=None):
+    """Enumerate installed SDK map VPK filenames, without loading map data."""
+    _limits(query,limit,offset)
+    directory=Path(maps_dir) if maps_dir is not None else source.DEFAULT_VPK.parent/'maps'
+    if not directory.is_dir():raise FileNotFoundError('SDK map directory not found')
+    # At most a small page and integer count are retained while scanning the directory.
+    import heapq
+    if offset+limit>1000:raise ValueError('Map offset plus limit must not exceed 1000')
+    counter=[0]
+    def matching():
+        for path in directory.iterdir():
+            if path.is_file() and path.suffix.casefold()=='.vpk' and query.casefold() in path.stem.casefold():
+                counter[0]+=1
+                yield path
+    page=heapq.nsmallest(offset+limit,matching(),key=lambda p:p.name.casefold())
+    count=counter[0];subset=page[offset:offset+limit]
+    rows=[{'asset':'maps/'+p.stem+'.vmap','file':str(p.absolute()),'size':p.stat().st_size,'mtime_ns':p.stat().st_mtime_ns} for p in subset]
+    return {'matches':rows,'offset':offset,'limit':limit,'total':count,'truncated':count>offset+len(rows),
+            'match_type':'map_vpk_filename','runtime_verified':False,
+            'note':'Map asset names are derived from installed VPK filenames; engine loadability has not been verified.'}

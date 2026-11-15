@@ -1,0 +1,93 @@
+"""Public MCP wrappers for saved-scene FK, baked IK, retarget and FX attachment."""
+from api_errors import safe_tools
+
+
+def register(mcp, read_scene, write_copy):
+    tool = safe_tools(mcp)
+
+    @tool()
+    def inspect_scene_skeleton(scene: str, model: str, raw_time: float=5.0,
+                               query: str='', limit: int=150, include_bind_pose: bool=False) -> dict:
+        """Inspect a real saved model's bone UUIDs, hierarchy, channels and sampled local/world XYZW poses. Optional bind data comes from native VMDL, not the current animated pose. Raw times may include preroll. CPU only; no engine evaluation."""
+        import math
+        import scene_authoring as dm
+        from skeleton_pose import SkeletonScene
+        if not math.isfinite(raw_time) or abs(raw_time)>86400 or not 1<=limit<=512 or len(query)>200:
+            raise ValueError('Invalid time, query or limit')
+        _, text = read_scene(scene)
+        rig = SkeletonScene(text, model)
+        bind = None
+        if include_bind_pose:
+            from rig_bindpose import load_bindpose
+            bind = load_bindpose(dm.attr(dm.one(text,'DmeGameModel',rig.model_id)[2],'modelName'))
+        matches = [b for b in rig.bones.values() if query.casefold() in b['name'].casefold()]
+        rows = []
+        for bone in matches[:limit]:
+            p,q = rig.sample_local(bone['id'],raw_time)
+            wp,wq = rig.sample_world(bone['id'],raw_time)
+            row = dict(bone, local_position=p, local_quaternion_xyzw=q,
+                       world_position=wp, world_quaternion_xyzw=wq)
+            if bind is not None: row['bind_pose'] = bind['bones'].get(bone['name'])
+            rows.append(row)
+        return {'model':rig.model_name,'model_id':rig.model_id,'bone_count':len(rig.bones),
+                'matches':len(matches),'bones':rows,'raw_time':raw_time,
+                'sampling':'linear vector / shortest-path SLERP; not live engine evaluation',
+                'bind_provenance':bind.get('provenance') if bind else None}
+
+    @tool()
+    def bake_two_bone_ik(scene: str, model: str, chain: list[str], target: list[float],
+                         pole: list[float], raw_times: list[float], output_name: str,
+                         weight: float=1.0, space: str='world',
+                         target_positions: list[list[float]] | None=None,
+                         pole_positions: list[list[float]] | None=None) -> dict:
+        """Bake analytic IK for [upper,lower,end] direct-child bones into a NEW DMX. Preserves bone lengths and position channels; unreachable target clamps. Static target/pole or one target_positions/pole_positions vector per raw_times sample. World or model_parent coordinates, XYZW. This is baked FK animation, not a live IK rig; re-bake after changing source motion."""
+        from rig_ik import solve_ik
+        _, text = read_scene(scene)
+        changed, details = solve_ik(text,model,chain,
+            target_positions if target_positions is not None else target,
+            pole_positions if pole_positions is not None else pole,raw_times,weight,space)
+        return dict(write_copy(changed,output_name),edit=details)
+
+    @tool()
+    def retarget_scene_animation(scene: str, source_model: str, target_model: str,
+                                  start: float, end: float, output_name: str,
+                                  sample_rate: float=24.0, reference_mode: str='bind',
+                                  source_reference_time: float | None=None,
+                                  target_reference_time: float | None=None,
+                                  mapping: dict[str,str] | None=None,
+                                  root_translation_scale: float | None=None) -> dict:
+        """Retarget rotations between distinct hero rigs already imported into the SAME scene, writing a NEW DMX. Default native VMDL bind poses correct differing rest axes; optional explicit sampled reference poses. Auto maps conservative shared humanoid bones or accepts explicit source->target names/UUIDs. Preserves target proportions/position channels unless root translation requested. No automatic contacts, weapon alignment or live constraints; visually verify."""
+        from rig_retarget import retarget
+        _, text = read_scene(scene)
+        changed, details = retarget(text,source_model,target_model,start,end,sample_rate,
+            source_reference_time,target_reference_time,mapping,root_translation_scale,
+            reference_mode=reference_mode)
+        return dict(write_copy(changed,output_name),edit=details)
+
+    @tool()
+    def bind_particle_to_bone(scene: str, model: str, bone: str, particle: str,
+                               raw_times: list[float], output_name: str,
+                               control_point: int=0,
+                               local_offset: list[float] | None=None,
+                               local_rotation: list[float] | None=None) -> dict:
+        """Bake an existing particle control point following a real animated bone into a NEW DMX. Computes world pose then converts to actual particle-parent coordinates. Offset and XYZW rotation are bone-local. Requires compatible shot/time mappings. Keeps outside keys; this is baked attachment: re-bake after changing the bone animation. CPU only, render to confirm the particle uses this CP."""
+        from rig_attachment import bake_particle_attachment
+        _, text = read_scene(scene)
+        changed, details = bake_particle_attachment(text,model,bone,particle,control_point,raw_times,
+            [0,0,0] if local_offset is None else local_offset,
+            [0,0,0,1] if local_rotation is None else local_rotation)
+        return dict(write_copy(changed,output_name),edit=details)
+
+    @tool()
+    def bake_bone_follow(scene: str, model: str, driven_bone: str, follow_bone: str,
+                          raw_times: list[float], output_name: str,
+                          reference_mode: str='bind', reference_time: float | None=None,
+                          local_offset: list[float] | None=None,
+                          local_rotation: list[float] | None=None) -> dict:
+        """Bake an accessory/helper bone following another bone in the SAME model into a NEW DMX, preserving actual hierarchy. Bind-derived relative offset by default, or explicit local offset/XYZW rotation; sampled reference mode requires reference_time. Useful to repair unmapped equipment after retarget. Rejects cycles; no live constraint. Confirm the driven bone really weights the accessory, then render."""
+        from rig_bone_follow import bake_bone_follow as bake
+        _, text = read_scene(scene)
+        changed, details = bake(text,model,driven_bone,follow_bone,raw_times,
+            reference_mode=reference_mode,reference_time=reference_time,
+            local_offset=local_offset,local_rotation=local_rotation)
+        return dict(write_copy(changed,output_name),edit=details)

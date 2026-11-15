@@ -1,0 +1,334 @@
+"""Narrow application-native commands, executed on the editor's Qt thread."""
+from pathlib import Path
+from PySide2 import QtCore, QtWidgets
+
+ROOT=Path(r'@PROJECT@').resolve()
+
+def sfm_action(objects,text):
+    import shiboken2
+    for action in objects():
+        if not shiboken2.isValid(action) or not isinstance(action,QtWidgets.QAction) or action.text()!=text:continue
+        parent=action.parent()
+        while parent is not None:
+            if parent.metaObject().className()=='CQSFMMainWindow':return action
+            parent=parent.parent()
+    raise ValueError('SFM command unavailable: '+text)
+
+def accept_scene_file(path,attempt=0):
+    candidates=[o for o in QtWidgets.QApplication.topLevelWidgets() if isinstance(o,QtWidgets.QFileDialog) and o.isVisible()]
+    if len(candidates)==1:
+        dialog=candidates[0]
+        if dialog.acceptMode()!=QtWidgets.QFileDialog.AcceptOpen:raise ValueError('Not an Open dialog')
+        dialog.setDirectory(str(path.parent))
+        dialog.selectFile(path.name)
+        filename=dialog.findChild(QtWidgets.QLineEdit,'fileNameEdit')
+        if filename is not None:filename.setText(path.name)
+        QtCore.QTimer.singleShot(100,dialog.accept)
+        return
+    if attempt<40:QtCore.QTimer.singleShot(150,lambda:accept_scene_file(path,attempt+1))
+
+def dispatch(request,app,objects):
+    operation=request['operation']
+    if operation=='app_execute_code':
+        import importlib
+        import script_operations
+        importlib.reload(script_operations)
+        return script_operations.dispatch(request,app,objects)
+    if operation.startswith('scene_') and operation!='scene_state':
+        import importlib
+        import scene_operations
+        importlib.reload(scene_operations)
+        return scene_operations.dispatch(request,app,objects)
+    if operation.startswith('hero_'):
+        import importlib
+        import hero_operations
+        importlib.reload(hero_operations)
+        handler=getattr(hero_operations,'dispatch',None)
+        if handler is not None:return handler(request,app,objects)
+        if operation=='hero_inspect':return hero_operations.inspect(request,app,objects)
+        raise ValueError('Unsupported hero operation')
+    if operation=='cancel_render':
+        dialogs=[o for o in QtWidgets.QApplication.topLevelWidgets() if o.metaObject().className()=='CQtMovieLayoffProgress' and o.isVisible()]
+        if len(dialogs)!=1:raise ValueError('No unique owned render progress dialog')
+        buttons=[o for o in dialogs[0].findChildren(QtWidgets.QAbstractButton) if o.text()=='Cancel']
+        if len(buttons)!=1:raise ValueError('Native render cancellation command unavailable')
+        QtCore.QTimer.singleShot(0,buttons[0].click)
+        return {'cancel_scheduled':True}
+    if operation=='snapshot':
+        import uuid
+        windows=[o for o in QtWidgets.QApplication.topLevelWidgets() if o.metaObject().className()=='CQSFMMainWindow']
+        if len(windows)!=1:raise ValueError('SFM unavailable')
+        directory=ROOT/'renders'/'MCPDiagnostics';directory.mkdir(parents=True,exist_ok=True)
+        path=directory/('qt_'+uuid.uuid4().hex[:12]+'.png')
+        if not windows[0].grab().save(str(path)):raise ValueError('Qt snapshot failed')
+        return {'path':str(path),'source':'SFM QWidget.grab; DirectX viewport may be blank'}
+    if operation=='first_frame':
+        windows=[o for o in QtWidgets.QApplication.topLevelWidgets() if o.metaObject().className()=='CQSFMMainWindow']
+        if len(windows)!=1:raise ValueError('SFM unavailable')
+        buttons=[o for o in windows[0].findChildren(QtWidgets.QAbstractButton) if o.toolTip()=='First Frame' and o.isVisible()]
+        if len(buttons)!=1:raise ValueError('First Frame command ambiguous')
+        buttons[0].click()
+        return {'time_labels':[{'name':o.objectName(),'text':o.text()} for o in windows[0].findChildren(QtWidgets.QLabel) if o.metaObject().className()=='CQSFMTimeLabel']}
+    if operation=='transport_controls':
+        windows=[o for o in QtWidgets.QApplication.topLevelWidgets() if o.metaObject().className()=='CQSFMMainWindow']
+        if len(windows)!=1:raise ValueError('SFM unavailable')
+        buttons=[];classes={}
+        for o in windows[0].findChildren(QtCore.QObject):
+            cls=o.metaObject().className();classes[cls]=classes.get(cls,0)+1
+            if isinstance(o,QtWidgets.QAbstractButton) and o.isVisible():buttons.append({'class':cls,'text':o.text(),'tooltip':o.toolTip(),'name':o.objectName()})
+        return {'buttons':buttons,'classes':classes}
+    if operation=='model_browser_controls':
+        windows=[o for o in QtWidgets.QApplication.topLevelWidgets() if o.windowTitle()=='Model Browser' and o.isVisible()]
+        if len(windows)!=1:raise ValueError('Model Browser unavailable')
+        result=[]
+        for o in windows[0].findChildren(QtWidgets.QWidget):
+            if isinstance(o,(QtWidgets.QAbstractButton,QtWidgets.QLabel,QtWidgets.QLineEdit)):
+                result.append({'class':o.metaObject().className(),'text':o.text(),'name':o.objectName(),'visible':o.isVisible()})
+        return {'controls':result}
+    if operation=='save_working_copy':
+        windows=[o for o in QtWidgets.QApplication.topLevelWidgets() if o.metaObject().className()=='CQSFMMainWindow']
+        if len(windows)!=1:raise ValueError('SFM document unavailable')
+        title=windows[0].windowTitle()
+        path=Path(title.split('[*]')[0]).resolve()
+        if ROOT/'MCP_Copies' not in path.parents or path.suffix.lower()!='.dmx':raise ValueError('Live save is allowed only for an existing MCP_Copies document')
+        action=sfm_action(objects,'Save')
+        QtCore.QTimer.singleShot(0,action.trigger)
+        return {'scheduled_save':str(path)}
+    if operation=='add_model_select':
+        asset=str(request['asset']).replace('\\','/')
+        if not asset.startswith('models/') or '..' in asset.split('/') or not asset.endswith('.vmdl'):raise ValueError('Expected a model asset path')
+        windows=[o for o in QtWidgets.QApplication.topLevelWidgets() if o.windowTitle()=='Model Browser' and o.isVisible()]
+        if len(windows)!=1:raise ValueError('Model Browser unavailable')
+        tables=[o for o in windows[0].findChildren(QtWidgets.QAbstractItemView) if o.metaObject().className()=='CQAssetTable']
+        if len(tables)!=1:raise ValueError('Asset table unavailable')
+        table=tables[0];model=table.model()
+        for row in range(QtCore.QAbstractItemModel.rowCount(model,QtCore.QModelIndex())):
+            index=QtCore.QAbstractItemModel.index(model,row,0,QtCore.QModelIndex())
+            if str(QtCore.QAbstractItemModel.data(model,index,QtCore.Qt.DisplayRole))!=asset:continue
+            grids=[o for o in windows[0].findChildren(QtWidgets.QWidget) if o.metaObject().className()=='CQAssetGridView' and o.isVisible()]
+            if len(grids)==1:
+                QtCore.QTimer.singleShot(0,lambda:grids[0].OnAssetPanelDoubleClicked(row))
+                return {'scheduled_add':asset,'native_method':'CQAssetGridView.OnAssetPanelDoubleClicked(int)','row':row}
+            table.selectionModel().setCurrentIndex(index,QtCore.QItemSelectionModel.ClearAndSelect|QtCore.QItemSelectionModel.Rows)
+            parent=table.parent()
+            while parent is not None and parent.metaObject().className()!='CQAssetListView':parent=parent.parent()
+            if parent is None:raise ValueError('Asset list controller unavailable')
+            QtCore.QTimer.singleShot(0,lambda:parent.ItemDoubleClicked(index))
+            return {'scheduled_add':asset,'native_method':'CQAssetListView.ItemDoubleClicked(QModelIndex)'}
+        raise ValueError('Exact model asset missing from filtered results')
+    if operation=='model_browser_search':
+        windows=[o for o in QtWidgets.QApplication.topLevelWidgets() if o.metaObject().className()=='CQAssetBrowserMainWnd' and o.windowTitle()=='Model Browser' and o.isVisible()]
+        if len(windows)!=1:raise ValueError('Model Browser unavailable')
+        edits=windows[0].findChildren(QtWidgets.QLineEdit,'filter_lineedit')
+        if len(edits)!=1:raise ValueError('Model filter ambiguous')
+        edits[0].setText(str(request['query']))
+        return {'filter':edits[0].text(),'results_pending':True}
+    if operation=='model_browser_results':
+        windows=[o for o in QtWidgets.QApplication.topLevelWidgets() if o.windowTitle()=='Model Browser' and o.isVisible()]
+        if len(windows)!=1:raise ValueError('Model Browser unavailable')
+        output=[]
+        for view in windows[0].findChildren(QtWidgets.QAbstractItemView):
+            model=view.model()
+            if model is None:continue
+            output.append({'class':view.metaObject().className(),'visible':view.isVisible(),'rows':QtCore.QAbstractItemModel.rowCount(model,QtCore.QModelIndex()),'columns':QtCore.QAbstractItemModel.columnCount(model,QtCore.QModelIndex()),
+                'headers':[str(QtCore.QAbstractItemModel.headerData(model,c,QtCore.Qt.Horizontal,QtCore.Qt.DisplayRole)) for c in range(QtCore.QAbstractItemModel.columnCount(model,QtCore.QModelIndex()))],
+                'samples':[[str(QtCore.QAbstractItemModel.data(model,QtCore.QAbstractItemModel.index(model,r,c,QtCore.QModelIndex()),QtCore.Qt.DisplayRole)) for c in range(min(5,QtCore.QAbstractItemModel.columnCount(model,QtCore.QModelIndex())))] for r in range(min(20,QtCore.QAbstractItemModel.rowCount(model,QtCore.QModelIndex())))]})
+        return {'views':output}
+    if operation=='windows':
+        result=[]
+        for o in QtWidgets.QApplication.topLevelWidgets():
+            if not o.isVisible():continue
+            meta=o.metaObject()
+            result.append({'class':meta.className(),'title':o.windowTitle(),'name':o.objectName(),
+                'methods':[bytes(meta.method(i).methodSignature()).decode() for i in range(meta.methodOffset(),meta.methodCount())],
+                'edits':[{'name':e.objectName(),'text':e.text()} for e in o.findChildren(QtWidgets.QLineEdit)]})
+        return {'windows':result}
+    if operation=='desktop_info':
+        import ctypes
+        from ctypes import wintypes
+        u=ctypes.WinDLL('user32');k=ctypes.WinDLL('kernel32')
+        u.GetThreadDesktop.argtypes=[wintypes.DWORD];u.GetThreadDesktop.restype=wintypes.HANDLE
+        u.OpenInputDesktop.argtypes=[wintypes.DWORD,wintypes.BOOL,wintypes.DWORD];u.OpenInputDesktop.restype=wintypes.HANDLE
+        u.GetUserObjectInformationW.argtypes=[wintypes.HANDLE,ctypes.c_int,ctypes.c_void_p,wintypes.DWORD,ctypes.POINTER(wintypes.DWORD)]
+        u.CloseDesktop.argtypes=[wintypes.HANDLE]
+        def name(handle):
+            text=ctypes.create_unicode_buffer(256);needed=wintypes.DWORD()
+            if not u.GetUserObjectInformationW(handle,2,text,ctypes.sizeof(text),ctypes.byref(needed)):raise ctypes.WinError()
+            return text.value
+        current=name(u.GetThreadDesktop(k.GetCurrentThreadId()))
+        active=u.OpenInputDesktop(0,False,1)
+        if not active:raise ctypes.WinError()
+        try:input_name=name(active)
+        finally:u.CloseDesktop(active)
+        return {'worker_desktop':current,'input_desktop':input_name,'separate':current!=input_name,'switch_desktop_called':False}
+    if operation=='dismiss_open_error':
+        for o in QtWidgets.QApplication.topLevelWidgets():
+            if isinstance(o,QtWidgets.QMessageBox) and o.windowTitle()=='Document was not opened':
+                o.accept();return {'dismissed':True}
+        return {'dismissed':False}
+    if operation=='add_model_dialog':
+        if any(isinstance(o,QtWidgets.QDialog) and o.isVisible() for o in QtWidgets.QApplication.topLevelWidgets()):raise ValueError('Resolve the current dialog first')
+        action=sfm_action(objects,'Create Animation Set For New Model')
+        QtCore.QTimer.singleShot(0,action.trigger)
+        return {'scheduled':'Create Animation Set For New Model'}
+    if operation=='start_render':
+        import uuid
+        width=request.get('width',1280);height=request.get('height',720)
+        if any(type(v) is not int or v<128 or v>4096 or v%2 for v in (width,height)) or width*height>3840*2160:raise ValueError('Invalid render dimensions')
+        dialogs=[o for o in QtWidgets.QApplication.topLevelWidgets() if o.metaObject().className()=='CQMovieLayoffSettingsDialog']
+        if len(dialogs)!=1:raise ValueError('Export settings dialog unavailable')
+        dialog=dialogs[0]
+        def normalized_label(text):
+            return ''.join(str(text).replace('&','').casefold().split())
+        resolution_edits=[]
+        combos=dialog.findChildren(QtWidgets.QComboBox)
+        for combo in combos:
+            items=[combo.itemText(i) for i in range(combo.count())]
+            if 'Image Sequence' in items:combo.setCurrentIndex(items.index('Image Sequence'))
+            elif 'PNG' in items:combo.setCurrentIndex(items.index('PNG'))
+            elif '1280 x 720 (720p)' in items:
+                combo.setCurrentIndex(items.index('1280 x 720 (720p)'))
+                resolution_edits=[e for e in dialog.findChildren(QtWidgets.QLineEdit) if e.text() in ('1280','720')]
+                if len(resolution_edits)!=2:raise ValueError('Unrecognized resolution controls')
+                combo.setCurrentIndex(items.index('custom'))
+                for edit,value in zip(resolution_edits,(width,height)):
+                    edit.setText(str(value));edit.editingFinished.emit()
+            elif 'Sequence' in items and 'Selected Shots' in items and 'Custom' in items:combo.setCurrentIndex(items.index('Sequence'))
+        checks=dialog.findChildren(QtWidgets.QCheckBox)
+        checkbox_before=[{'text':check.text(),'checked':check.isChecked()} for check in checks]
+        for check in checks:
+            label=normalized_label(check.text())
+            if label in ('separatewavfile','writealphaimage','writedepthimage'):check.setChecked(False)
+            if request.get('preview') and label in ('depthoffield','motionblur','subpixeljitterantialiasing'):check.setChecked(False)
+        directory=ROOT/'renders'/('MCP_'+uuid.uuid4().hex[:12])
+        directory.mkdir(parents=True,exist_ok=False)
+        prefix=directory/'abrams'
+        edits=dialog.findChildren(QtWidgets.QLineEdit)
+        if not edits or not edits[0].text().startswith(str(ROOT)):raise ValueError('Unrecognized output path control')
+        edits[0].setText(str(prefix))
+        edits[0].editingFinished.emit()
+        dialog.UpdateDocumentFromUI()
+        # Read actual controls after UpdateDocumentFromUI, rather than returning
+        # requested values as if the native exporter had confirmed them.
+        combo_readback=[{'name':c.objectName(),'items':[c.itemText(i) for i in range(c.count())],
+                         'current_index':c.currentIndex(),'current_text':c.currentText()} for c in combos]
+        edit_readback=[{'name':e.objectName(),'text':e.text()} for e in dialog.findChildren(QtWidgets.QLineEdit)]
+        dimensions={'width':None,'height':None,'source':'unidentified_native_controls'}
+        if len(resolution_edits)==2:
+            try:
+                dimensions={'width':int(resolution_edits[0].text()),'height':int(resolution_edits[1].text()),
+                            'source':'native_resolution_edits_after_UpdateDocumentFromUI'}
+            except (TypeError,ValueError):pass
+        fps_controls=[]
+        # Only explicitly named FPS controls or an explicit native label/buddy
+        # relationship count. Sequence frame rate may be inherited from DMX and
+        # absent here; no requested/encoder FPS is substituted in that case.
+        for control in combos+list(dialog.findChildren(QtWidgets.QLineEdit)):
+            if normalized_label(control.objectName()) in ('fps','framerate','framespersecond','fpscombo','frameratecombo','fpsedit','framerateedit'):
+                fps_controls.append({'name':control.objectName(),'text':control.currentText() if isinstance(control,QtWidgets.QComboBox) else control.text(),'source':'explicit_native_control_name'})
+        for label in dialog.findChildren(QtWidgets.QLabel):
+            text=normalized_label(label.text()).rstrip(':')
+            buddy=label.buddy()
+            if text in ('fps','framerate','framespersecond') and isinstance(buddy,(QtWidgets.QLineEdit,QtWidgets.QComboBox)):
+                fps_controls.append({'name':buddy.objectName(),'text':buddy.currentText() if isinstance(buddy,QtWidgets.QComboBox) else buddy.text(),'source':'explicit_native_label_buddy','label':label.text()})
+        fps_values=[]
+        for control in fps_controls:
+            try:
+                value=float(control['text'].strip())
+                if value>0 and value<1000:fps_values.append(value)
+            except (TypeError,ValueError):pass
+        fps=fps_values[0] if fps_values and all(value==fps_values[0] for value in fps_values) else None
+        readback={'source':'s2fm-native-export-dialog-readback','preview_requested':bool(request.get('preview')),
+                  'checkboxes_before':checkbox_before,'checkboxes':[{'text':c.text(),'checked':c.isChecked()} for c in checks],
+                  'combos':combo_readback,'edits':edit_readback,'dimensions':dimensions,
+                  'fps':fps,'fps_controls':fps_controls,'fps_provenance':'explicit_native_control' if fps is not None else 'unknown_not_exposed_or_ambiguous'}
+        QtCore.QTimer.singleShot(0,dialog.OnExport)
+        return {'scheduled':True,'directory':str(directory),'prefix':str(prefix),'format':'PNG','width':dimensions['width'],'height':dimensions['height'],
+                'requested_dimensions':{'width':width,'height':height},'native_export_settings':readback,'complete':False}
+    if operation=='export_settings':
+        dialogs=[o for o in QtWidgets.QApplication.topLevelWidgets() if o.metaObject().className()=='CQMovieLayoffSettingsDialog']
+        if len(dialogs)!=1:raise ValueError('Export settings dialog unavailable')
+        dialog=dialogs[0];controls=[]
+        for i,c in enumerate(dialog.findChildren(QtWidgets.QWidget)):
+            if isinstance(c,(QtWidgets.QLineEdit,QtWidgets.QComboBox,QtWidgets.QAbstractButton)):
+                row={'index':i,'class':c.metaObject().className(),'enabled':c.isEnabled(),'visible':c.isVisible()}
+                if isinstance(c,QtWidgets.QComboBox):row.update(items=[c.itemText(j) for j in range(c.count())],current=c.currentIndex())
+                else:row['text']=c.text()
+                if isinstance(c,QtWidgets.QAbstractButton):row['checked']=c.isChecked()
+                controls.append(row)
+        meta=dialog.metaObject()
+        return {'controls':controls,'methods':[bytes(meta.method(i).methodSignature()).decode() for i in range(meta.methodOffset(),meta.methodCount())]}
+    if operation=='scene_state':
+        import ctypes
+        k=ctypes.WinDLL('kernel32');k.GetModuleHandleW.restype=ctypes.c_void_p
+        windows=[o for o in QtWidgets.QApplication.topLevelWidgets() if o.metaObject().className()=='CQSFMMainWindow']
+        return {'sfm_loaded':bool(k.GetModuleHandleW('sfm.dll')),
+            'windows':[{'title':o.windowTitle(),'visible':o.isVisible(),'modified':o.isWindowModified()} for o in windows],
+            'dialogs':[o.metaObject().className() for o in QtWidgets.QApplication.topLevelWidgets() if isinstance(o,QtWidgets.QDialog) and o.isVisible()]}
+    if operation=='prepare_file_menu':
+        matches=[o for o in objects() if o.metaObject().className()=='CQSFMMainWindow']
+        if len(matches)!=1:raise ValueError('SFM main window unavailable')
+        matches[0].OnAboutToShowFileMenu()
+        return {'prepared':True}
+    if operation=='export_movie_dialog':
+        import shiboken2
+        for action in objects():
+            if shiboken2.isValid(action) and isinstance(action,QtWidgets.QAction) and action.text()=='Movie...':
+                QtCore.QTimer.singleShot(0,action.trigger)
+                return {'scheduled':'Movie...'}
+        raise ValueError('Movie export action unavailable')
+    if operation=='list_actions':
+        needle=request.get('contains','filmmaker').casefold()
+        result=[]
+        import shiboken2
+        for o in objects():
+            if not shiboken2.isValid(o) or not isinstance(o,QtWidgets.QAction) or needle not in o.text().casefold():continue
+            parents=[];p=o.parent()
+            while p is not None:
+                parents.append(p.metaObject().className()+':'+p.objectName());p=p.parent()
+            result.append({'text':o.text(),'name':o.objectName(),'enabled':o.isEnabled(),'parents':parents})
+        return {'actions':result}
+    if operation=='open_sfm':
+        import shiboken2
+        candidates=objects()
+        for action in candidates:
+            if not shiboken2.isValid(action) or not isinstance(action,QtWidgets.QAction):continue
+            text=action.text()
+            if text!='Source Filmmaker':continue
+            QtCore.QTimer.singleShot(0,action.trigger)
+            return {'scheduled':text}
+        raise ValueError('Filmmaker application action unavailable')
+    if operation=='dialogs':
+        return {'dialogs':[{'class':o.metaObject().className(),'name':o.objectName(),'title':o.windowTitle(),
+            'widgets':[{'class':c.metaObject().className(),'name':c.objectName(),
+                'text':c.text() if hasattr(c,'text') else ''} for c in o.findChildren(QtWidgets.QWidget)][:200]}
+            for o in QtWidgets.QApplication.topLevelWidgets() if isinstance(o,QtWidgets.QDialog) and o.isVisible()]}
+    if operation=='open_scene':
+        path=(ROOT/request['scene']).resolve()
+        if ROOT not in path.parents or path.suffix.lower()!='.dmx' or not path.is_file():raise ValueError('Scene outside project or missing')
+        for o in QtWidgets.QApplication.topLevelWidgets():
+            if o.metaObject().className()=='CQSFMNewWizardDialog':
+                method=getattr(o,'OnOpenRecentFile',None)
+                if method is None:raise ValueError('Qt did not expose startup wizard open method')
+                QtCore.QTimer.singleShot(0,lambda:method(str(path)))
+                return {'scheduled_open':str(path),'native_method':'CQSFMNewWizardDialog.OnOpenRecentFile'}
+        matches=[o for o in objects() if o.metaObject().className()=='CQSFMController']
+        if len(matches)!=1:
+            windows=[o for o in objects() if o.metaObject().className()=='CQSFMMainWindow']
+            if any(o.isWindowModified() for o in windows):raise ValueError('Unsaved background scene')
+            if windows and str(path).casefold() in windows[0].windowTitle().casefold():return {'loaded':str(path),'already_open':True}
+            app.setAttribute(QtCore.Qt.AA_DontUseNativeDialogs,True)
+            action=sfm_action(objects,'Open...')
+            QtCore.QTimer.singleShot(150,lambda:accept_scene_file(path))
+            QtCore.QTimer.singleShot(0,action.trigger)
+            return {'scheduled_open':str(path),'native_method':'SFM Open action and QFileDialog API'}
+        method=getattr(matches[0],'OnOpenRecentDocument',None)
+        if method is None:raise ValueError('Qt did not expose OnOpenRecentDocument')
+        QtCore.QTimer.singleShot(0,lambda:method(str(path)))
+        return {'scheduled_open':str(path),'native_method':'CQSFMController.OnOpenRecentDocument'}
+    if operation=='shutdown':
+        browsers=[o for o in QtWidgets.QApplication.topLevelWidgets() if o.metaObject().className()=='CQAssetBrowserMainWnd' and o.windowTitle()=='Asset Browser']
+        if len(browsers)!=1:raise ValueError('Engine shutdown controller unavailable')
+        QtCore.QTimer.singleShot(150,browsers[0].ShutdownEngine)
+        return {'closing':True,'native_method':'CQAssetBrowserMainWnd.ShutdownEngine'}
+    raise ValueError('Unsupported application operation: '+str(operation))

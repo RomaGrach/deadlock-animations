@@ -1,0 +1,63 @@
+"""Public MCP wrapper for validated normalized skeletal-motion files."""
+import hashlib
+import json
+from pathlib import Path
+from functools import wraps
+from mcp.server.mcpserver.exceptions import ToolError
+import motion_import
+
+ROOTS = (Path(r'@RUNTIME@\creative\dance_reel\assets'),
+         Path(r'@BRIDGE@\creative'))
+MAX_MOTION_BYTES = 32 * 1024 * 1024
+
+
+def read_motion_file(path, roots=ROOTS):
+    if not isinstance(path,str) or not path:
+        raise ValueError('motion_path must be an absolute JSON path')
+    original=Path(path)
+    if not original.is_absolute() or original.suffix.lower()!='.json':
+        raise ValueError('motion_path must be an absolute JSON path')
+    resolved=original.resolve()
+    if not any(resolved.is_relative_to(root.resolve()) for root in roots):
+        raise ValueError('Motion file must be inside an approved creative assets directory')
+    if not resolved.is_file() or resolved.stat().st_size>MAX_MOTION_BYTES:
+        raise ValueError('Motion JSON is missing or exceeds 32 MiB')
+    raw=resolved.read_bytes()
+    if len(raw)>MAX_MOTION_BYTES:raise ValueError('Motion JSON exceeds 32 MiB')
+    try:
+        value=json.loads(raw.decode('utf-8-sig'))
+    except (UnicodeError,ValueError) as error:
+        raise ValueError('Invalid UTF-8 motion JSON: '+str(error)) from error
+    return value, {'path':str(resolved),'bytes':len(raw),'sha256':hashlib.sha256(raw).hexdigest()}
+
+
+def register(mcp,read_scene,write_copy):
+    def safe_tool():
+        def decorate(fn):
+            @wraps(fn)
+            def wrapped(*args,**kwargs):
+                try:return fn(*args,**kwargs)
+                except ValueError as error:raise ToolError(str(error)) from error
+            return mcp.tool()(wrapped)
+        return decorate
+
+    @safe_tool()
+    def import_skeletal_motion(scene: str,model: str,motion_path: str,start: float,end: float,
+                               output_name: str,sample_rate: float=24,source_start: float|None=None,
+                               root_translation: str='scaled',mapping: dict|None=None,
+                               reset_unmapped: bool=True,preserve_clavicle_bind: bool=False,
+                               align_terminal_hands: bool=False) -> dict:
+        """Bake evaluated normalized mocap into existing S2FM bone channels in a NEW DMX copy.
+
+        Source JSON must be in an approved creative folder. Real VMDL bind
+        orientations, source rest/pre-rotations and Y-up conversion are used;
+        target limb proportions are retained. Mode-0 helpers are not overwritten.
+        Motion is not an IK/contact/ground or visual render guarantee.
+        """
+        motion,provenance=read_motion_file(motion_path)
+        _,text=read_scene(scene)
+        changed,details=motion_import.import_motion(text,model,motion,start,end,sample_rate,
+            source_start=source_start,root_translation=root_translation,mapping=mapping,
+            reset_unmapped=reset_unmapped,preserve_clavicle_bind=preserve_clavicle_bind,
+            align_terminal_hands=align_terminal_hands)
+        return dict(write_copy(changed,output_name),motion_file=provenance,edit=details)

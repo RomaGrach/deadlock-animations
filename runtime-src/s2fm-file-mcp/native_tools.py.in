@@ -1,0 +1,284 @@
+from api_errors import safe_tools
+"""High-level authoring over the private Qt worker; no desktop input."""
+import hashlib
+import json
+from pathlib import Path
+import re
+import time
+
+import worker_control as worker
+from native_client import request
+
+def wait_until(function,timeout=30,label='operation'):
+    end=time.monotonic()+timeout;last=None
+    while time.monotonic()<end:
+        last=function()
+        if last:return last
+        time.sleep(.2)
+    raise TimeoutError(label+' did not finish; last state '+str(last))
+
+def loaded_scene(owner,scene,timeout=90):
+    relative=worker.checked_scene(scene)
+    path=(worker.PROJECT/relative).resolve()
+    expected=str(path).casefold()
+    with path.open('rb') as stream:
+        before=hashlib.file_digest(stream,'sha256').hexdigest()
+    worker.open_scene(relative,owner=owner)
+    state=wait_until(lambda: _loaded(owner,expected),timeout,'scene load')
+    with path.open('rb') as stream:
+        after=hashlib.file_digest(stream,'sha256').hexdigest()
+    if before!=after:
+        raise RuntimeError('Scene file changed during native document load')
+    return {**state,'loaded_scene_path':str(path),'loaded_scene_sha256':before,
+            'loaded_scene_sha256_after':after,
+            'loaded_scene_hash_provenance':'sha256_before_open_and_after_matching_native_document'}
+
+def _loaded(owner,expected):
+    state=request('scene_state',owner=owner)
+    if state['dialogs']:return None
+    # Match the complete path in the SFM title, not a similarly named file prefix.
+    titles=(w.get('title','').casefold() for w in state['windows'])
+    return state if any(title in (expected+'[*] - source filmmaker [beta]',
+                                   expected+' - source filmmaker [beta]') for title in titles) else None
+
+def document_path(owner,editable=False):
+    current=request('scene_state',owner=owner)
+    windows=current['windows']
+    if len(windows)!=1:raise ValueError('One SFM document is required')
+    path=Path(windows[0]['title'].split('[*]')[0]).resolve()
+    if not path.is_relative_to(worker.PROJECT) or not path.is_file():raise ValueError('Document outside the project')
+    if editable and not path.is_relative_to(worker.PROJECT/'MCP_Copies'):raise ValueError('Live editing requires an MCP_Copies working document')
+    return path,current
+
+def save_working(owner):
+    path,current=document_path(owner,editable=True)
+    if current['dialogs']:raise ValueError('Finish the current native dialog before saving')
+    before=path.stat().st_mtime_ns
+    dirty=any(w.get('modified') for w in current['windows'])
+    request('save_working_copy',owner=owner)
+    def saved():
+        now=request('scene_state',owner=owner)
+        if any(w.get('modified') for w in now['windows']):return None
+        if dirty and path.stat().st_mtime_ns<=before:return None
+        return {'path':str(path),'saved':True,'dirty_before':dirty}
+    return wait_until(saved,40,'native save')
+
+def save_copy(owner,output_name):
+    pending=request('scene_save_as',owner=owner,output_name=output_name)
+    def saved():
+        status=request('scene_save_status',owner=owner)
+        if status.get('state')=='error':raise RuntimeError(status)
+        if status.get('state')=='saved_unverified':return status
+    return wait_until(saved,40,'native Save As')
+
+def import_model(owner,model_asset,read_scene):
+    path,_=document_path(owner,editable=True)
+    from scene_authoring import blocks,attr
+    _,before=read_scene(str(path))
+    known={attr(b,'id') for _,_,b in blocks(before,'DmeGameModel')}
+    request('first_frame',owner=owner)
+    request('add_model_dialog',owner=owner)
+    # The browser builds/filter results asynchronously; exact selection is required.
+    wait_until(lambda: _try_request('hero_list_view',owner),30,'model browser List mode')
+    request('model_browser_search',owner=owner,query=model_asset)
+    # The native filter is debounced and rebuilds its selection model. Selecting
+    # an old matching row before the filter settles is not stable acceptance.
+    time.sleep(1.2)
+    def selected():
+        result=_try_request('hero_select_asset',owner,asset=model_asset)
+        return result if result and result.get('selected') and result.get('current')==model_asset else None
+    for attempt in range(4):
+        wait_until(selected,30,'exact model selection')
+        time.sleep(.4)
+        try:
+            request('hero_accept_asset',owner=owner,asset=model_asset)
+            break
+        except RuntimeError as error:
+            if 'not selected' not in str(error) or attempt==3:raise
+    wait_until(lambda: not any(w['title']=='Model Browser' for w in request('windows',owner=owner)['windows']),30,'model acceptance')
+    save_working(owner)
+    _,after=read_scene(str(path))
+    result=[]
+    for _,_,body in blocks(after,'DmeGameModel'):
+        if attr(body,'id') in known:continue
+        result.append({'id':attr(body,'id'),'name':attr(body,'name'),'model':attr(body,'modelName'),
+            'bone_dags':sum(1 for _,_,b in blocks(body,'DmeDag') if (attr(b,'name') or '').startswith('bone '))})
+    if not result or not any(r['model']==model_asset for r in result):raise RuntimeError('Native import did not add the requested model to the saved DMX')
+    return {'path':str(path),'models':result,'saved_graph_verified':True,'render_verified':False}
+
+def _try_request(operation,owner,**arguments):
+    try:return request(operation,owner=owner,**arguments)
+    except RuntimeError:return None
+
+def apply_sequence(owner,object_name,sequence,read_scene,channel_parts):
+    path,_=document_path(owner,editable=True)
+    from scene_authoring import blocks,attr
+    _,before=read_scene(str(path))
+    models=[b for _,_,b in blocks(before,'DmeGameModel') if attr(b,'name')==object_name or attr(b,'id')==object_name]
+    if len(models)!=1:raise ValueError('Object missing or ambiguous; use its exact model name or UUID')
+    model_id=attr(models[0],'id')
+    sets=[b for _,_,b in blocks(before,'DmeAnimationSet') if attr(b,'gameModel')==model_id]
+    if len(sets)!=1:raise ValueError('No unique animation set for this model')
+    set_name=attr(sets[0],'name')
+    request('first_frame',owner=owner)
+    request('hero_show_animation_editor',owner=owner)
+    request('hero_select_set',owner=owner,name=set_name)
+    wait_until(lambda: _try_request('hero_open_sequence',owner,name=set_name),20,'animation-set selection')
+    wait_until(lambda: _try_request('hero_menu_import_sequence',owner),20,'Import Sequence action')
+    wait_until(lambda: _try_request('hero_sequence_select',owner,sequence=sequence),30,'exact native sequence')
+    request('hero_sequence_accept',owner=owner,sequence=sequence)
+    wait_until(lambda: not request('scene_state',owner=owner)['dialogs'],60,'sequence bake')
+    _try_request('hero_close_menu',owner)
+    save_working(owner)
+    _,after=read_scene(str(path))
+    targets={model_id,*re.findall(r'"element"\s+"([^"\n]+)"',models[0])}
+    samples=[];channels=0;varying=0
+    for _,_,b in blocks(after,'DmeChannel'):
+        if attr(b,'toElement') not in targets:continue
+        channels+=1;parts=channel_parts(b)
+        if parts and len({tuple(v) for v in parts[3]})>1:
+            varying+=1
+            if len(samples)<6:samples.append({'id':attr(b,'id'),'name':attr(b,'name'),'keys':len(parts[2])})
+    if before==after:raise RuntimeError('Sequence acceptance did not change the saved scene')
+    return {'path':str(path),'object':object_name,'animation_set':set_name,'sequence':sequence,'saved_graph_changed':True,'model_channels':channels,'varying_model_channels':varying,'samples':samples,'render_verified':False}
+
+def create_element(owner,kind,read_scene,particle_asset=None):
+    import scene_authoring
+    path,_=document_path(owner,editable=True)
+    _,before=read_scene(str(path));known=set(scene_authoring.graph_index(before))
+    if kind=='particle' and (not particle_asset or not re.fullmatch(r'particles/[A-Za-z0-9_./-]+\.vpcf',particle_asset) or '..' in particle_asset.split('/')):
+        raise ValueError('A real particles/...vpcf asset is required')
+    request('first_frame',owner=owner)
+    request('scene_create',owner=owner,kind=kind)
+    if kind=='particle':
+        wait_until(lambda: _try_request('scene_particle_list_view',owner),30,'particle List view')
+        request('scene_particle_search',owner=owner,query=particle_asset)
+        time.sleep(1.2)
+        for attempt in range(4):
+            wait_until(lambda: _try_request('scene_particle_select',owner,asset=particle_asset),30,'exact particle selection')
+            time.sleep(.4)
+            try:
+                request('scene_particle_accept',owner=owner,asset=particle_asset)
+                break
+            except RuntimeError as error:
+                if 'not selected' not in str(error) or attempt==3:raise
+    def ready_to_save():
+        current=request('scene_state',owner=owner)
+        if current['dialogs']:return None
+        windows=request('windows',owner=owner)['windows']
+        if any('Particle Definition Browser' in w['title'] for w in windows):return None
+        return current
+    wait_until(ready_to_save,30,'native element creation')
+    save_working(owner)
+    _,after=read_scene(str(path));nodes=scene_authoring.graph_index(after)
+    desired=lambda t:t=='DmeCamera' if kind=='camera' else (t=='DmeGameParticleSystem' if kind=='particle' else 'Light' in t)
+    created=[{'id':i,'type':n['type'],'name':n['name']} for i,n in nodes.items() if i not in known and desired(n['type'])]
+    if not created:raise RuntimeError('Native operation did not create the requested element in saved DMX')
+    if kind=='particle' and particle_asset not in after:raise RuntimeError('Particle definition missing from saved scene')
+    return {'path':str(path),'kind':kind,'elements':created,'saved_graph_verified':True,'render_verified':False}
+
+def register(mcp,read_scene,write_copy,channel_parts):
+    tool=safe_tools(mcp)
+    @tool()
+    def background_execute_app_code(owner: str,code: str) -> dict:
+        """Run trusted short authoring Python inside the owned S2FM Qt thread, without OS input, injection or other app sessions. Namespace: app, QtCore, QtWidgets, shiboken2, objects(), math, json, result and captured print. Code <=20 KB, result <=256 KiB. Does not start GPU, save automatically or prove rendering. For application API extension, not untrusted-code execution or OS automation."""
+        worker.authorize(owner)
+        return request('app_execute_code',owner=owner,code=code,timeout=45)
+
+    @tool()
+    def background_wait_ready(owner: str,timeout_seconds: int=180,launcher_pid: int|None=None) -> dict:
+        """Programmatically wait for the owned worker, resource grant and private-desktop bridge; no GUI input or repeated agent polling."""
+        return worker.wait_ready(owner,timeout_seconds,launcher_pid=launcher_pid)
+
+    @tool()
+    def background_load_scene(owner: str,scene: str,timeout_seconds: int=90) -> dict:
+        """Open a saved project scene and wait for the actual native document title and closed startup dialog. Source files are not edited."""
+        return loaded_scene(owner,scene,timeout_seconds)
+
+    @tool()
+    def background_native_command(owner: str,operation: str,arguments: dict|None=None) -> dict:
+        """Invoke a known application-native command in the owned private worker. Supports hero_*/scene_* authoring, inspection, snapshot and cancellation. Scheduled actions need independent completion/DMX/render checks. Never sends OS input or controls a visible user session."""
+        worker.authorize(owner)
+        allowed=operation.startswith(('hero_','scene_')) or operation in ['inspect','snapshot','list_actions','windows','cancel_render','first_frame']
+        if not allowed:raise ValueError('Use a public lifecycle tool for this operation')
+        arguments=arguments or {}
+        if set(arguments)&{'operation','owner','target_pid'}:raise ValueError('Reserved command metadata')
+        return request(operation,owner=owner,**arguments)
+
+    @tool()
+    def background_import_hero(owner: str,hero: str) -> dict:
+        """Import an installed hero through the native Model Browser including its real engine skeleton, save the working copy and verify new model/bone graph. Requires an MCP_Copies document. Use list_deadlock_heroes for IDs; rendering is a separate check."""
+        import asset_catalog
+        records=asset_catalog.hero_definitions()['heroes']
+        matches=[r for r in records if r['id']==hero or r['id'].removeprefix('hero_')==hero]
+        if len(matches)!=1 or not matches[0]['model_installed']:raise ValueError('Hero is missing/ambiguous or its model is not installed')
+        result=import_model(owner,matches[0]['model'],read_scene)
+        result['hero']=matches[0]['id']
+        return result
+
+    @tool()
+    def background_import_model(owner: str,model_asset: str) -> dict:
+        """Import an exact installed model asset through native S2FM, including available skeleton/control data, save and verify the actual graph. Use models/...vmdl paths; no rig is invented."""
+        if not re.fullmatch(r'models/[A-Za-z0-9_./+-]+\.vmdl',model_asset) or '..' in model_asset.split('/'):raise ValueError('Invalid model resource path')
+        return import_model(owner,model_asset,read_scene)
+
+    @tool()
+    def background_apply_hero_animation(owner: str,object_name: str,sequence: str) -> dict:
+        """Choose an exact ready native sequence for an imported character, bake it through S2FM, save and verify real channel changes. Object may be exact model name or UUID; no animation is synthesized from filenames."""
+        return apply_sequence(owner,object_name,sequence,read_scene,channel_parts)
+
+    @tool()
+    def background_save_working_copy(owner: str) -> dict:
+        """Save only the current MCP_Copies document through native S2FM, then validate it through Valve DMX conversion."""
+        result=save_working(owner)
+        _,text=read_scene(result['path'])
+        result['valve_dmx_readback']=bool(text)
+        return result
+
+    @tool()
+    def background_create_camera(owner: str) -> dict:
+        """Create a real native S2FM camera with its controls/channels, save the working copy and inspect the resulting graph. Camera placement and shot assignment are separate explicit operations."""
+        return create_element(owner,'camera',read_scene)
+
+    @tool()
+    def background_create_light(owner: str,kind: str='point_light') -> dict:
+        """Create a native point/projected/directional/spot/orthographic light, save and verify its actual DMX node. Per-light property support follows the installed schema; rendering verifies visual effect."""
+        if kind not in ['point_light','projected_light','directional_light','spot_light','orthographic_light']:raise ValueError('Unsupported light kind')
+        return create_element(owner,kind,read_scene)
+
+    @tool()
+    def background_import_particle(owner: str,particle_asset: str) -> dict:
+        """Import a real installed particle definition through native S2FM with its control points, save and verify the selected definition in DMX. Find resource paths with find_deadlock_resources; placement/timing/rendering remain explicit."""
+        return create_element(owner,'particle',read_scene,particle_asset)
+
+    @tool()
+    def background_save_copy(owner: str,output_name: str) -> dict:
+        """Native Save As to a new ASCII file in MCP_Copies and independent DMX read-back. S2FM may retain its previous current-document title; returned path is the saved checkpoint."""
+        result=save_copy(owner,output_name)
+        _,text=read_scene(result['path']);result['valve_dmx_readback']=bool(text)
+        return result
+
+    @tool()
+    def background_wait_render_progress(owner: str,minimum_frames: int=1,require_idle: bool=False,timeout_seconds: int=60) -> dict:
+        """Wait for observed PNG progress and optionally for the native render dialog to close. This does not certify render completion or media validity."""
+        if type(minimum_frames) is not int or not 0<=minimum_frames<=10000 or type(require_idle) is not bool or (minimum_frames==0 and not require_idle):
+            raise ValueError('Invalid progress requirements')
+        if type(timeout_seconds) is not int or not 1<=timeout_seconds<=900:
+            raise ValueError('Invalid wait timeout')
+        def progressed():
+            state=worker.render_status(owner=owner)
+            count=state.get('png_frames')
+            active=state.get('render_dialog_active')
+            if type(count) is not int or count<0 or type(active) is not bool:
+                return None
+            return state if count>=minimum_frames and (not require_idle or not active) else None
+        return wait_until(progressed,timeout_seconds,'native render progress')
+
+    @tool()
+    def background_wait_render(owner: str,expected_frames: int,timeout_seconds: int=600) -> dict:
+        """Wait in code for expected PNGs and the native progress dialog to finish. A separate finish_render command encodes and fully validates the video."""
+        if not 1<=expected_frames<=10000 or not 1<=timeout_seconds<=900:raise ValueError('Invalid wait limits')
+        def finished():
+            state=worker.render_status(owner=owner)
+            return state if state['png_frames']==expected_frames and not state['render_dialog_active'] else None
+        return wait_until(finished,timeout_seconds,'native render')

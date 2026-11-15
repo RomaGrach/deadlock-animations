@@ -1,0 +1,14 @@
+# Mocap, text-to-motion and reference dances
+Prefer a real recorded clip or validated generator for full-body movement. Preserve provenance, source identity, license and conversion details. CMU BVH decoding helper is included in runtime-src/creative/dance_reel; recordings are not bundled. Inspect hierarchy, channel order and whether a synthetic first T-pose is a reference rather than motion.
+
+import_skeletal_motion reads normalized JSON in its allowed creative roots, up to 32 MiB. The schema includes coordinate_system (three_y_up or source2_z_up), fps, bones(name,parent,position,quaternion), frames(time,positions,rotations). All arrays share bone order; quaternions are XYZW. Actual local rest transforms and pre-rotations are essential. Source scale comes from leg proportions; target limb lengths remain intact.
+
+Y-up→Z-up conversion alone is insufficient. Align source and target shoulder left-right axes and check pelvis/facing. Freeze or explicitly set model root so a previous run Sequence does not carry the hero away. Root translation scaled preserves recorded steps but does not guarantee foot contacts. Facing depends on each clip, not just hero identity.
+
+Optional MoMask: separate environment, official source/checkpoints; get_momask_status reads files only. generate_motion_from_text or generate_and_apply_motion requires owner, English action prompt, seed and stable generation_id. Native 20 fps; duration 2–9.8 seconds in 0.2-second increments. Wait in code; complete=false is not a result. Retry the SAME generation_id/request to resume, not to duplicate. MoMask owns its queued command, no extra lease.
+
+Use preserve_clavicle_bind=true and align_terminal_hands=true for MoMask transfer, explicitly for import_skeletal_motion. These preserve clavicles and align terminal hands; the 22-joint source has no finger acting. Inspect hands/shoulders/feet/props on real rendered frames. Text-to-motion is not video-to-motion or beat-conditioned choreography. A specific reference dance needs matching recorded motion (e.g. evaluated VMD), conversion and timing checks; direct VMD import is not implemented. Blender/mmd_tools is optional for a separately qualified VMD conversion, never a default GPU dependency.
+
+Restore weapon/accessory constraints or remove weapons through supported operations. Verify the actual geometry: Abrams coat can form flat plates due to procedural $cloth_* mode-0 channels even after resetting coat_* helpers. Do not claim a universal fix or bypass unsupported channels. Use a proven alternative hero or a separately verified solution.
+
+Check location/floor from actual map geometry rather than guessed Z; preview skin, feet and framing across the whole path. Reference music must match the supplied reference when requested; do not substitute a random beat and claim compliance. Rights for supplied reference media remain separate from source-code licensing.

@@ -1,0 +1,104 @@
+"""Bounded file RPC to our explicitly started, private-desktop S2FM tool."""
+import json
+import os
+from pathlib import Path
+import time
+import uuid
+
+RPC=Path(r'@PROJECT@\_mcp_rpc')
+HERE=Path(__file__).resolve().parent
+RECEIPTS=Path(r'@DESK@\state\receipts')
+
+def canonical_owner(owner):
+    if not isinstance(owner, str): raise ValueError('A chat UUID owner is required')
+    try: value=uuid.UUID(owner)
+    except (ValueError, AttributeError): raise ValueError('Invalid chat UUID owner') from None
+    if str(value) != owner.lower(): raise ValueError('Use a canonical hyphenated chat UUID')
+    return str(value)
+
+def worker_owner(state):
+    job_id=state.get('job_id')
+    if not isinstance(job_id,str) or not __import__('re').fullmatch(r'[a-f0-9]{20}',job_id):
+        raise RuntimeError('Worker has no valid resource desk receipt ID')
+    receipt=json.loads((RECEIPTS/(job_id+'.json')).read_text(encoding='utf-8'))
+    if receipt.get('job',{}).get('id') != job_id:
+        raise RuntimeError('Resource receipt ID mismatch')
+    owner=canonical_owner(receipt['job']['owner'])
+    if state.get('owner') is not None and canonical_owner(state['owner']) != owner:
+        raise RuntimeError('Worker owner disagrees with resource receipt')
+    return owner
+
+def authorize(owner, state=None, bridge=None):
+    owner=canonical_owner(owner)
+    if state is None: state=json.loads((HERE/'worker_state.json').read_text(encoding='utf-8'))
+    if worker_owner(state)!=owner: raise PermissionError('Worker belongs to another chat')
+    if bridge is not None:
+        if state.get('pid')!=bridge.get('pid'): raise RuntimeError('Worker and bridge PID mismatch')
+        if bridge.get('owner') is not None and canonical_owner(bridge['owner'])!=owner:
+            raise PermissionError('Bridge belongs to another chat')
+    return owner
+
+def _sharing_error(error):
+    return isinstance(error, PermissionError) or getattr(error,'winerror',None) in (5,32,33)
+
+def _retry_io(action, deadline, *, missing_ok=False):
+    while True:
+        try:return action()
+        except FileNotFoundError:
+            if missing_ok:return None
+            raise
+        except OSError as error:
+            if not _sharing_error(error) or time.monotonic()>=deadline:raise
+            time.sleep(min(.05,max(0,deadline-time.monotonic())))
+
+def _cleanup(path, seconds=.25):
+    # Best effort cleanup must never replace a successful result or the real error.
+    try:_retry_io(lambda:path.unlink(),time.monotonic()+seconds,missing_ok=True)
+    except OSError:pass
+
+def request(operation, timeout=30, owner=None, **arguments):
+    if not isinstance(timeout,(int,float)) or isinstance(timeout,bool) or not 0<timeout<=900:
+        raise ValueError('Invalid RPC timeout')
+    deadline=time.monotonic()+timeout
+    state=json.loads(_retry_io(lambda:(HERE/'worker_state.json').read_text(encoding='utf-8'),deadline))
+    bridge=json.loads(_retry_io(lambda:(RPC/'bridge_status.json').read_text(encoding='utf-8'),deadline))
+    if state.get('state')!='running' or state.get('pid')!=bridge.get('pid'):
+        raise RuntimeError('No verified running background bridge')
+    owner=authorize(owner if owner is not None else worker_owner(state),state,bridge)
+    token=uuid.uuid4().hex
+    inbox=RPC/'inbox'/(token+'.json')
+    outbox=RPC/'outbox'/inbox.name
+    data=dict(arguments,operation=operation,target_pid=state['pid'],owner=owner,
+              expires_at=time.time()+max(0,deadline-time.monotonic()))
+    temporary=inbox.with_suffix('.tmp')
+    try:
+        _retry_io(lambda:temporary.write_text(json.dumps(data),encoding='utf-8'),deadline)
+        _retry_io(lambda:os.replace(temporary,inbox),deadline)
+        while time.monotonic()<deadline:
+            try:
+                raw=_retry_io(lambda:outbox.read_text(encoding='utf-8'),min(deadline,time.monotonic()+.2))
+            except FileNotFoundError:
+                time.sleep(min(.1,max(0,deadline-time.monotonic())));continue
+            except OSError as error:
+                if not _sharing_error(error):raise
+                continue
+            result=json.loads(raw)
+            _cleanup(outbox)
+            if not result.get('ok'):raise RuntimeError(result.get('error'))
+            return result['result']
+        raise TimeoutError('Background Qt bridge did not respond before deadline; an already dispatched operation may still complete')
+    finally:
+        _cleanup(temporary)
+        _cleanup(inbox)
+
+if __name__=='__main__':
+    import argparse
+    parser=argparse.ArgumentParser()
+    parser.add_argument('operation')
+    parser.add_argument('--arguments',default='{}')
+    parser.add_argument('--output')
+    args=parser.parse_args()
+    result=request(args.operation,**json.loads(args.arguments))
+    text=json.dumps(result,ensure_ascii=False,indent=2)
+    if args.output:Path(args.output).write_text(text,encoding='utf-8')
+    else:print(text)

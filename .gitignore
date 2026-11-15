@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+.venv/
+config/machine.local.json
+runtime/
+work/
+*.log
+*.exe
+*.dll
+*.vpk
+*.dem
+*.dmx
+*.mp4
+*.pt
+*.pth
+*.tar

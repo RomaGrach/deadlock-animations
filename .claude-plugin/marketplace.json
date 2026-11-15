@@ -1,0 +1,13 @@
+{
+  "name": "deadlock-animations-marketplace",
+  "owner": {
+    "name": "RomaGrach"
+  },
+  "plugins": [
+    {
+      "name": "deadlock-animations",
+      "source": "./",
+      "description": "Deadlock S2FM scenes, mocap and background replay capture for Windows agents."
+    }
+  ]
+}

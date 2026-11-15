@@ -1,0 +1,148 @@
+"""Bake a particle control point to a sampled animated bone in a DMX copy.
+
+The operation uses the same XYZW world transform convention as skeleton_pose;
+it never adds a static parent reference or edits an open S2FM document.
+"""
+from __future__ import annotations
+import math
+import re
+import scene_authoring as dm
+import skeleton_pose as sk
+
+
+def _values(value,length,label):
+    if not isinstance(value,(list,tuple)) or len(value)!=length or any(isinstance(x,bool) or not isinstance(x,(int,float)) or not math.isfinite(x) or abs(x)>1e7 for x in value):
+        raise ValueError('Invalid '+label)
+    value=[float(x) for x in value]
+    if length==4:
+        if abs(sum(x*x for x in value)-1)>0.001:raise ValueError(label+' must be a normalized XYZW quaternion')
+        value=sk.qnorm(value)
+    return value
+
+
+def _sample_times(raw_times):
+    if not isinstance(raw_times,(list,tuple)) or not 2<=len(raw_times)<=512:
+        raise ValueError('Supply 2..512 raw-time samples')
+    result=[]
+    for t in raw_times:
+        if isinstance(t,bool) or not isinstance(t,(int,float)) or not math.isfinite(t) or abs(t)>86400:
+            raise ValueError('Invalid raw time')
+        result.append(float(t))
+    ticks=[round(t*10000) for t in result]
+    if any(a>=b for a,b in zip(ticks,ticks[1:])):
+        raise ValueError('Raw times must increase at DMX 0.0001-second resolution')
+    return result
+
+
+def _log_entries(text,cp,field):
+    channels=dm._channels_to(text,cp['transform_id'],field)
+    if len(channels)!=1:raise ValueError('Control point requires one '+field+' channel')
+    ch=channels[0][2];channel_id=dm.attr(ch,'id');dim=3 if field=='position' else 4
+    if dm.attr(ch,'mode')!='3' or dm.attr(ch,'fromAttribute')!=('valuePosition' if dim==3 else 'valueOrientation'):
+        raise ValueError('Unsupported particle control point channel')
+    layer='DmeVector3LogLayer' if dim==3 else 'DmeQuaternionLogLayer'
+    if len(list(dm.blocks(ch,layer)))!=1 or re.search(r'"compressed"\s+"binary"\s*"\s*[^\s"]',ch,re.S):
+        raise ValueError('Unsupported or compressed control point log')
+    typ='vector3' if dim==3 else 'quaternion'
+    def array(key,kind):
+        m=re.search(r'"'+key+r'"\s+"'+kind+r'"\s*\[(.*?)\]',ch,re.S)
+        if not m:raise ValueError('Missing control point log array '+key)
+        return re.findall(r'"([^"\n]+)"',m[1])
+    old_t=array('times','time_array');old_v=array('values',typ+'_array');curves=array('curvetypes','int_array')
+    if curves:raise ValueError('Cannot faithfully replace control point curve types')
+    if len(old_t)!=len(old_v):raise ValueError('Inconsistent control point log')
+    entries=[]
+    for t,v in zip(old_t,old_v):
+        try:t=float(t);v=[float(x) for x in v.split()]
+        except ValueError:raise ValueError('Invalid control point log value') from None
+        if not math.isfinite(t) or abs(t)>86400:raise ValueError('Invalid existing control point time')
+        entries.append((t,_values(v,dim,'existing '+field)))
+    if any(round(a[0]*10000)>=round(b[0]*10000) for a,b in zip(entries,entries[1:])):
+        raise ValueError('Existing control point keys are not strictly increasing')
+    return channel_id,entries
+
+
+def _compatible_timing(text,channel_ids):
+    """Require all affected log clips to have the same local time mapping and shot."""
+    lookup={c:[] for c in channel_ids};film=list(dm.blocks(text,'DmeFilmClip'))
+    for start,end,clip in dm.blocks(text,'DmeChannelsClip'):
+        refs=set(re.findall(r'"element"\s+"([^"\n]+)"',clip))
+        refs.update(dm.attr(x,'id') for _,_,x in dm.blocks(clip,'DmeChannel'))
+        intersection=refs.intersection(lookup)
+        if not intersection:continue
+        frames=list(dm.blocks(clip,'DmeTimeFrame'))
+        if len(frames)!=1:raise ValueError('Channel clip must have one explicit time frame')
+        frame=frames[0][2]
+        try:timeline=tuple(float(dm.attr(frame,k)) for k in ('start','offset','scale'))
+        except (ValueError,TypeError):raise ValueError('Invalid channel clip time mapping') from None
+        if any(not math.isfinite(x) for x in timeline) or timeline[2]==0:raise ValueError('Invalid channel clip time mapping')
+        ancestors=[(a,b,x) for a,b,x in film if a<start and end<=b]
+        if not ancestors:raise ValueError('Cannot establish channel clip shot ownership')
+        shot=min(ancestors,key=lambda v:v[1]-v[0]);shot_id=dm.attr(shot[2],'id')
+        for cid in intersection:lookup[cid].append((shot_id,timeline))
+    if any(len(x)!=1 for x in lookup.values()):raise ValueError('Channel clip membership missing or ambiguous')
+    mappings={value[0] for value in lookup.values()}
+    if len(mappings)!=1:raise ValueError('Bone and particle channel time mappings or shots differ')
+    shot_id,timeline=next(iter(mappings))
+    return {'shot_id':shot_id,'start':timeline[0],'offset':timeline[1],'scale':timeline[2]}
+
+
+def _path_channels(skeleton,bone_id,model_chain,particle_chain,cp_ids):
+    ids=set(cp_ids);seen=set();current=bone_id
+    while current is not None:
+        if current in seen:raise ValueError('Bone parent cycle')
+        seen.add(current);bone=skeleton.bones[current]
+        ids.update(x for x in (bone['position_channel_id'],bone['orientation_channel_id']) if x)
+        current=bone['parent']
+    for node in model_chain+particle_chain:
+        ids.update(node.get('position_channels',[]));ids.update(node.get('orientation_channels',[]))
+    return ids
+
+
+def _merge(old,times,values):
+    lo,hi=round(times[0]*10000),round(times[-1]*10000)
+    kept=[(t,v) for t,v in old if not lo<=round(t*10000)<=hi]
+    merged=sorted(kept+list(zip(times,values)),key=lambda item:item[0])
+    return [x[0] for x in merged],[x[1] for x in merged],len(kept)
+
+
+def bake_particle_attachment(text,model_selector,bone_selector,particle_name,control_point,raw_times,local_offset=(0,0,0),local_rotation=(0,0,0,1)):
+    """Return (new text, evidence); callers must save a NEW DMX and verify in S2FM."""
+    times=_sample_times(raw_times)
+    offset=_values(local_offset,3,'local offset');rotation=_values(local_rotation,4,'local rotation')
+    particle,pid=dm._particle(text,particle_name)
+    pname=dm.attr(particle,'name');cp=dm._particle_cp(text,pid,control_point)
+    skeleton=sk.SkeletonScene(text,model_selector)
+    bone_id=skeleton.resolve_bone(bone_selector)
+    model_block=dm.one(text,'DmeGameModel',skeleton.model_id)[2]
+    procedural=dm.attr(model_block,'evaluateProceduralBones') in ('1','true')
+    model_chain=dm.inspect_dag_hierarchy(text,'DmeGameModel',skeleton.model_name,skeleton.model_id)['chain_object_to_root']
+    parent_chain=dm.inspect_dag_hierarchy(text,'DmeGameParticleSystem',pname,pid)['chain_object_to_root']
+    cp_chain=dm.inspect_dag_hierarchy(text,'DmeDag',cp['name'],cp['dag_id'])['chain_object_to_root']
+    if len(cp_chain)<2 or cp_chain[1]['id']!=pid:raise ValueError('Unsupported particle control point parent')
+    if not model_chain or not parent_chain or model_chain[-1]['id']!=parent_chain[-1]['id']:
+        raise ValueError('Bone and particle must be in the same scene DAG')
+    p_id,p_old=_log_entries(text,cp,'position');q_id,q_old=_log_entries(text,cp,'orientation')
+    skeleton.validate_compatible_timeframes([bone_id,pid,cp['dag_id']])
+    mapping=_compatible_timing(text,_path_channels(skeleton,bone_id,model_chain,parent_chain,[p_id,q_id]))
+    positions=[];orientations=[]
+    for t in times:
+        bone_p,bone_q=skeleton.sample_world(bone_id,t)
+        target_p=sk.vadd(bone_p,sk.qrotate(bone_q,offset));target_q=sk.qnorm(sk.qmul(bone_q,rotation))
+        parent_p,parent_q=skeleton.sample_dag_world(pid,t);parent_inv=sk.qinv(parent_q)
+        positions.append(sk.qrotate(parent_inv,sk.vsub(target_p,parent_p)))
+        orientations.append(sk.qnorm(sk.qmul(parent_inv,target_q)))
+    pt,pv,preserved_p=_merge(p_old,times,positions)
+    qt,qv,preserved_q=_merge(q_old,times,orientations)
+    text,p_report=dm.set_particle_control_point_keyframes(text,pid,control_point,'position',pt,pv)
+    text,q_report=dm.set_particle_control_point_keyframes(text,pid,control_point,'orientation',qt,qv)
+    return text,{'model':skeleton.model_name,'model_id':skeleton.model_id,
+        'bone':skeleton.bones[bone_id]['name'],'bone_id':bone_id,'particle':pname,'particle_id':pid,
+        'control_point':control_point,'control_point_dag_id':cp['dag_id'],'transform_id':cp['transform_id'],
+        'samples':len(times),'raw_times':times,'local_offset':offset,'local_rotation_xyzw':rotation,
+        'timing':mapping,'channels':[{'field':'position','channel_id':p_report['channel_id'],'outside_keys_preserved':preserved_p},
+                                     {'field':'orientation','channel_id':q_report['channel_id'],'outside_keys_preserved':preserved_q}],
+        'method':'sampled world bone transform converted to particle parent local coordinates',
+        'runtime_verified':False,'procedural_bones_enabled':procedural,'procedural_pose_verified':False,
+        'boundary_interpolation_may_change':True,
+        'note':'Only sampled keyframes are constrained. Procedural bones and indirect operators are not evaluated; interpolation, engine behavior and appearance need S2FM render verification.'}

@@ -1,0 +1,297 @@
+"""Personal resource desk. SQLite transactions are the authority, UI is a view."""
+from contextlib import contextmanager, closing
+import hashlib
+import json
+from pathlib import Path
+import secrets
+import sqlite3
+import time
+
+ROOT = Path(__file__).resolve().parent
+ACTIVE = ('active', 'running', 'stale', 'cancelling')
+TERMINAL = ('succeeded', 'failed', 'cancelled', 'released', 'interrupted')
+PROFILES = {
+    'studio': {'label': 'Студия / локальная модель', 'gpu': True},
+    'blender': {'label': 'Blender / GPU-этап', 'gpu': True},
+    'unity': {'label': 'Unity / GPU-этап', 'gpu': True},
+    'cuda': {'label': 'Свой CUDA / ML-скрипт', 'gpu': True},
+    'cpu': {'label': 'Подготовка / CPU', 'gpu': False},
+}
+
+
+def load_config():
+    return json.loads((ROOT / 'config.json').read_text('utf-8'))
+
+
+def validate(data):
+    allowed = {'owner', 'title', 'profile', 'kind', 'ram_mib', 'commit_mib', 'vram_mib',
+               'cpu_percent', 'expected_seconds', 'priority', 'key', 'command', 'cwd'}
+    if not isinstance(data, dict) or set(data) - allowed:
+        raise ValueError('Неизвестные поля заявки')
+    required = {'owner', 'title', 'profile', 'kind', 'ram_mib', 'commit_mib', 'vram_mib', 'key'}
+    if required - set(data):
+        raise ValueError('Не хватает полей: ' + ', '.join(sorted(required - set(data))))
+    data = dict(data)
+    for field, maximum in (('owner', 200), ('title', 180), ('key', 200)):
+        if not isinstance(data[field], str) or not 1 <= len(data[field].strip()) <= maximum:
+            raise ValueError('Недопустимое поле ' + field)
+    if data['profile'] not in PROFILES or data['kind'] not in ('command', 'lease'):
+        raise ValueError('Неизвестный профиль или режим')
+    data.setdefault('cpu_percent', 25); data.setdefault('expected_seconds', 600); data.setdefault('priority', 1)
+    for field, low, high in (('ram_mib', 1, 1048576), ('commit_mib', 1, 1048576),
+                            ('vram_mib', 0, 1048576), ('cpu_percent', 1, 70),
+                            ('expected_seconds', 1, 604800), ('priority', 0, 2)):
+        value = data[field]
+        if type(value) is not int or not low <= value <= high:
+            raise ValueError('Недопустимое значение ' + field)
+    if PROFILES[data['profile']]['gpu'] and not data['vram_mib']:
+        raise ValueError('Для GPU-этапа укажите оценку пикового VRAM в МиБ')
+    if not PROFILES[data['profile']]['gpu'] and data['vram_mib']:
+        raise ValueError('CPU-профиль не резервирует VRAM; для CUDA выберите GPU-профиль')
+    if data['kind'] == 'command':
+        command = data.get('command'); cwd = data.get('cwd')
+        if (not isinstance(command, list) or not 1 <= len(command) <= 128 or
+                any(not isinstance(v, str) or len(v) > 16000 or '\x00' in v for v in command)):
+            raise ValueError('command — массив аргументов, без shell-строки')
+        if not Path(command[0]).is_absolute() or not Path(command[0]).is_file():
+            raise ValueError('Первый аргумент должен быть абсолютным путём существующего executable')
+        if not isinstance(cwd, str) or not Path(cwd).is_absolute() or not Path(cwd).is_dir():
+            raise ValueError('Укажите существующий абсолютный cwd')
+    elif 'command' in data or 'cwd' in data:
+        raise ValueError('Аренда не запускает команду')
+    return data
+
+
+def blocker(spec, holders, telemetry, config, now):
+    if not telemetry or now - telemetry.get('sampled_at', 0) > 12:
+        return 'Нет свежих счётчиков памяти'
+    if len(holders) >= config['max_parallel_jobs']:
+        return 'Достигнут лимит параллельных этапов'
+    gpu = PROFILES[spec['profile']]['gpu']
+    if gpu and any(PROFILES[j['spec']['profile']]['gpu'] for j in holders):
+        return 'GPU занят другой арендой; тяжёлые GPU-этапы выполняются по одному'
+    if gpu and not telemetry.get('gpu'):
+        return 'GPU недоступен или его счётчики неизвестны'
+    if gpu and telemetry['gpu']['free_mib'] < spec['vram_mib'] + config['vram_reserve_mib']:
+        return 'Не хватает свободной VRAM с учётом резерва для рабочего стола'
+    # Conservative: keep the full declared budget in addition to measured pressure.
+    # No per-process physical attribution is assumed under WDDM.
+    for requested, measured, reserve, label in (
+        ('ram_mib', 'ram_free_mib', 'ram_reserve_mib', 'RAM'),
+        ('commit_mib', 'commit_free_mib', 'commit_reserve_mib', 'commit')):
+        if telemetry.get(measured) is None:
+            return 'Нет достоверного счётчика ' + label
+        remaining = telemetry[measured] - sum(j['spec'][requested] for j in holders)
+        if remaining < spec[requested] + config[reserve]:
+            return 'Не хватает ' + label + ' с учётом резерва и других аренд'
+    if sum(j['spec']['cpu_percent'] for j in holders) + spec['cpu_percent'] > config['max_cpu_percent']:
+        return 'Зарезервирован бюджет CPU'
+    return None
+
+
+class Desk:
+    def __init__(self, directory=None, config=None, clock=time.time):
+        self.directory = Path(directory or ROOT / 'state')
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.path = self.directory / 'desk.sqlite3'
+        self.config = config or load_config(); self.clock = clock
+        with closing(self.connect()) as db:
+            db.executescript('''
+                PRAGMA journal_mode=WAL;
+                CREATE TABLE IF NOT EXISTS jobs (
+                    id TEXT PRIMARY KEY, owner TEXT NOT NULL, request_key TEXT NOT NULL,
+                    fingerprint TEXT NOT NULL, token TEXT NOT NULL, spec TEXT NOT NULL,
+                    state TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL,
+                    expires REAL, pid INTEGER, process_identity TEXT, reason TEXT,
+                    result TEXT, cancel_requested INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE(owner, request_key));
+                CREATE TABLE IF NOT EXISTS events (
+                    revision INTEGER PRIMARY KEY AUTOINCREMENT, job_id TEXT, at REAL NOT NULL,
+                    kind TEXT NOT NULL, detail TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            ''')
+
+    def connect(self):
+        db = sqlite3.connect(self.path, timeout=15, isolation_level=None)
+        db.row_factory = sqlite3.Row
+        db.execute('PRAGMA busy_timeout=15000')
+        return db
+
+    @contextmanager
+    def transaction(self):
+        db = self.connect()
+        try:
+            db.execute('BEGIN IMMEDIATE'); yield db; db.commit()
+        except BaseException:
+            db.rollback(); raise
+        finally:
+            db.close()
+
+    def event(self, db, job_id, kind, detail=''):
+        db.execute('INSERT INTO events(job_id,at,kind,detail) VALUES(?,?,?,?)',
+                   (job_id, self.clock(), kind, detail[:1000]))
+
+    @staticmethod
+    def public(row):
+        data = dict(row); data['spec'] = json.loads(data['spec'])
+        data['result'] = json.loads(data['result']) if data['result'] else None
+        for field in ('token', 'fingerprint', 'request_key', 'process_identity'):
+            data.pop(field, None)
+        # Status never floods context with commands/environment. Detailed receipts are local.
+        data['spec'].pop('command', None); data['spec'].pop('cwd', None); data['spec'].pop('key', None)
+        return data
+
+    def submit(self, data):
+        spec = validate(data)
+        raw = json.dumps(spec, ensure_ascii=False, sort_keys=True)
+        fingerprint = hashlib.sha256(raw.encode()).hexdigest(); now = self.clock()
+        with self.transaction() as db:
+            old = db.execute('SELECT * FROM jobs WHERE owner=? AND request_key=?', (spec['owner'], spec['key'])).fetchone()
+            if old:
+                if old['fingerprint'] != fingerprint:
+                    raise ValueError('Этот ключ уже использован для другой заявки')
+                return {'job': self.public(old), 'token': old['token'], 'duplicate': True}
+            if db.execute("SELECT COUNT(*) FROM jobs WHERE state IN ('queued','active','running','stale','cancelling')").fetchone()[0] >= 128:
+                raise ValueError('В общей очереди уже 128 незавершённых этапов')
+            job_id = secrets.token_hex(10); token = secrets.token_urlsafe(32)
+            db.execute('INSERT INTO jobs(id,owner,request_key,fingerprint,token,spec,state,created,updated) '
+                       'VALUES(?,?,?,?,?,?,?,?,?)', (job_id, spec['owner'], spec['key'], fingerprint, token, raw,
+                                                   'queued', now, now))
+            self.event(db, job_id, 'queued', spec['title'])
+            row = db.execute('SELECT * FROM jobs WHERE id=?', (job_id,)).fetchone()
+            return {'job': self.public(row), 'token': token, 'duplicate': False}
+
+    def get(self, job_id, token=None):
+        with closing(self.connect()) as db:
+            row = db.execute('SELECT * FROM jobs WHERE id=?', (job_id,)).fetchone()
+            if not row:
+                raise ValueError('Заявка не найдена')
+            if token is not None and not secrets.compare_digest(row['token'], token):
+                raise ValueError('Неверный токен владельца')
+            return self.public(row)
+
+    def snapshot(self, limit=200):
+        with closing(self.connect()) as db:
+            rows = db.execute("SELECT * FROM jobs ORDER BY CASE WHEN state IN ('queued','active','running','stale','cancelling') THEN 0 ELSE 1 END, created DESC LIMIT ?", (limit,)).fetchall()
+            revision = db.execute('SELECT COALESCE(MAX(revision),0) FROM events').fetchone()[0]
+            meta = {r['key']: json.loads(r['value']) for r in db.execute('SELECT * FROM meta')}
+            return {'app': 'personal-resource-desk-v1', 'revision': revision, 'jobs': [self.public(r) for r in rows],
+                    'instance_id':hashlib.sha256(str(self.directory.resolve()).casefold().encode()).hexdigest()[:16],
+                    'telemetry': meta.get('telemetry'), 'policy': self.config, 'profiles': PROFILES}
+
+    def events(self, after=0):
+        with closing(self.connect()) as db:
+            return [dict(r) for r in db.execute('SELECT * FROM events WHERE revision>? ORDER BY revision LIMIT 100', (after,))]
+
+    def tick(self, telemetry):
+        now = self.clock(); grants = []
+        with self.transaction() as db:
+            db.execute('INSERT OR REPLACE INTO meta VALUES(?,?)', ('telemetry', json.dumps(telemetry)))
+            holders = [self.public(r) for r in db.execute("SELECT * FROM jobs WHERE state IN ('active','running','stale','cancelling')")]
+            for job in holders:
+                if job['state'] == 'active' and job['expires'] <= now:
+                    db.execute("UPDATE jobs SET state='stale', reason=?, updated=? WHERE id=?",
+                               ('Владелец не продлил аренду. Ресурсы пока удерживаются.', now, job['id']))
+                    self.event(db, job['id'], 'stale', 'Аренда просрочена; автоматического освобождения нет')
+            queued = [dict(r) for r in db.execute("SELECT * FROM jobs WHERE state='queued'")]
+            queued.sort(key=lambda r: (-(json.loads(r['spec'])['priority'] +
+                int((now-r['created']) // self.config['aging_seconds'])), r['created'], r['id']))
+            barrier_gpu = False
+            for row in queued:
+                spec = json.loads(row['spec']); wants_gpu = PROFILES[spec['profile']]['gpu']
+                reason = blocker(spec, holders, telemetry, self.config, now)
+                if barrier_gpu and wants_gpu:
+                    reason = 'Ожидает более старая GPU-заявка; обгон временно закрыт'
+                if reason:
+                    if row['reason'] != reason:
+                        db.execute('UPDATE jobs SET reason=? WHERE id=?', (reason, row['id']))
+                        self.event(db, row['id'], 'waiting', reason)
+                    if wants_gpu and now - row['created'] >= self.config['max_backfill_wait_seconds']:
+                        barrier_gpu = True
+                    continue
+                state = 'running' if spec['kind'] == 'command' else 'active'
+                expires = now + self.config['lease_seconds'] if spec['kind'] == 'lease' else None
+                db.execute('UPDATE jobs SET state=?,reason=NULL,updated=?,expires=? WHERE id=?',
+                           (state, now, expires, row['id']))
+                self.event(db, row['id'], state, 'Ресурсы выделены')
+                row.update(state=state, expires=expires)
+                holders.append(self.public(row)); grants.append({'id': row['id'], 'spec': spec})
+        return grants
+
+    def action(self, job_id, token, action, **options):
+        now = self.clock()
+        with self.transaction() as db:
+            row = db.execute('SELECT * FROM jobs WHERE id=?', (job_id,)).fetchone()
+            if not row or not isinstance(token, str) or not secrets.compare_digest(row['token'], token):
+                raise ValueError('Нет заявки или неверный токен владельца')
+            state = row['state']; spec = json.loads(row['spec'])
+            if action == 'renew':
+                if spec['kind'] != 'lease' or state not in ('active', 'stale'):
+                    raise ValueError('Можно продлить только выданную аренду')
+                db.execute("UPDATE jobs SET state='active',expires=?,updated=?,reason=NULL WHERE id=?",
+                           (now+self.config['lease_seconds'], now, job_id))
+            elif action == 'release':
+                if spec['kind'] != 'lease' or state not in ('active', 'stale'):
+                    raise ValueError('Освобождение возможно только для выданной аренды')
+                if options.get('resources_released') is not True:
+                    raise ValueError('Сначала завершите GPU-этап/выгрузите модель и подтвердите resources_released=true')
+                db.execute("UPDATE jobs SET state='released',updated=?,reason=NULL WHERE id=?", (now, job_id))
+            elif action == 'cancel':
+                if state == 'queued':
+                    db.execute("UPDATE jobs SET state='cancelled',updated=?,reason=NULL WHERE id=?", (now, job_id))
+                elif spec['kind'] == 'command' and state in ('running', 'cancelling'):
+                    db.execute("UPDATE jobs SET state='cancelling',cancel_requested=1,updated=? WHERE id=?", (now, job_id))
+                else:
+                    raise ValueError('Активную аренду нужно освободить после завершения работы')
+            elif action == 'priority':
+                if state != 'queued' or type(options.get('priority')) is not int or options['priority'] not in (0, 1, 2):
+                    raise ValueError('Приоритет 0/1/2 меняется только у ожидающей заявки')
+                spec['priority'] = options['priority']
+                db.execute('UPDATE jobs SET spec=?,updated=? WHERE id=?', (json.dumps(spec, ensure_ascii=False), now, job_id))
+            elif action == 'note':
+                text = options.get('text')
+                if not isinstance(text, str) or not 1 <= len(text.strip()) <= 600:
+                    raise ValueError('Событие должно содержать 1–600 символов')
+                self.event(db, job_id, 'note', text)
+                return {'recorded': True}
+            else:
+                raise ValueError('Неизвестное действие')
+            self.event(db, job_id, action)
+            return self.public(db.execute('SELECT * FROM jobs WHERE id=?', (job_id,)).fetchone())
+
+    def set_process(self, job_id, pid, identity):
+        with self.transaction() as db:
+            db.execute('UPDATE jobs SET pid=?,process_identity=? WHERE id=?', (pid, identity, job_id))
+            self.event(db, job_id, 'process', 'Запущено собственное дерево процессов')
+
+    def finish(self, job_id, state, result):
+        if state not in TERMINAL:
+            raise ValueError('Неверное конечное состояние')
+        with self.transaction() as db:
+            db.execute('UPDATE jobs SET state=?,result=?,updated=?,reason=NULL WHERE id=?',
+                       (state, json.dumps(result, ensure_ascii=False), self.clock(), job_id))
+            self.event(db, job_id, state, str(result.get('message', '')))
+
+    def uncertain(self, job_id, reason):
+        with self.transaction() as db:
+            db.execute("UPDATE jobs SET state='stale',reason=?,updated=? WHERE id=?", (reason,self.clock(),job_id))
+            self.event(db,job_id,'cleanup_uncertain',reason)
+
+    def recover(self):
+        # A crashed broker's Job handles close. Still retain reservations until explicitly reconciled.
+        with self.transaction() as db:
+            rows = db.execute("SELECT id FROM jobs WHERE state IN ('running','cancelling')").fetchall()
+            for row in rows:
+                db.execute("UPDATE jobs SET state='stale',reason=? WHERE id=?",
+                           ('Диспетчер перезапущен. Проверьте завершение собственного процесса.', row['id']))
+                self.event(db, row['id'], 'recovery', 'Повторного запуска команды не будет')
+
+    def reconcile(self, job_id, process_identity):
+        with self.transaction() as db:
+            row = db.execute('SELECT * FROM jobs WHERE id=?', (job_id,)).fetchone()
+            if not row or row['state'] != 'stale' or json.loads(row['spec'])['kind'] != 'command':
+                raise ValueError('Нет прерванной команды для сверки')
+            if row['pid'] and (process_identity == 'unknown' or process_identity == row['process_identity']):
+                raise ValueError('Процесс ещё жив или его состояние неизвестно; аренда сохранена')
+            db.execute("UPDATE jobs SET state='interrupted',updated=?,reason=NULL WHERE id=?", (self.clock(), job_id))
+            self.event(db, job_id, 'interrupted', 'Собственный процесс завершён; команда не повторялась')

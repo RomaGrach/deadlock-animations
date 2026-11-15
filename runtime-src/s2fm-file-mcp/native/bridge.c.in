@@ -1,0 +1,104 @@
+/* ToolSystem2_001 adapter for the user's offline CSDK installation.
+ * No injection, executable patching, input synthesis, sockets or startup service.
+ * ABI reference: TVConstantine/S2FM_Mod_Pack reshade/tool/rs_tool.cpp (BSD-3-Clause).
+ * All implementation below is specific to this local MCP bridge.
+ */
+#include <windows.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef void (*InitFn)(int);
+typedef void (*HomeFn)(const wchar_t*);
+typedef int (*RunFn)(const char*);
+typedef int (*GilFn)(void);
+typedef void (*ReleaseFn)(int);
+typedef void* (*SaveThreadFn)(void);
+static HMODULE python_module;
+static RunFn py_run;
+static GilFn gil_ensure;
+static ReleaseFn gil_release;
+static int booted;
+static DWORD last_tick;
+static DWORD main_thread;
+static int authorized_worker;
+
+static int is_worker(void) {
+    char owner[80],desktop[128],expected[64]; DWORD needed=0; size_t i,j=0;
+    if(authorized_worker)return authorized_worker>0;
+    authorized_worker=-1;
+    if(GetEnvironmentVariableA("CODEX_S2FM_MCP_WORKER",owner,sizeof(owner)) != 36)return 0;
+    memcpy(expected,"CodexS2FM_",10); j=10;
+    for(i=0;i<36;i++) {
+        char c=owner[i];
+        if(i==8||i==13||i==18||i==23) { if(c!='-')return 0; continue; }
+        if(!((c>='0'&&c<='9')||(c>='a'&&c<='f')))return 0;
+        expected[j++]=c;
+    }
+    expected[j]=0;
+    if(!GetUserObjectInformationA(GetThreadDesktop(GetCurrentThreadId()),UOI_NAME,desktop,sizeof(desktop),&needed))return 0;
+    if(strcmp(desktop,expected))return 0;
+    authorized_worker=1;return 1;
+}
+
+static void note(const char* message) {
+    HANDLE f=CreateFileA("@PROJECT@\\_mcp_rpc\\native.log",FILE_APPEND_DATA,FILE_SHARE_READ|FILE_SHARE_WRITE,0,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,0);
+    if(f!=INVALID_HANDLE_VALUE){DWORD done;WriteFile(f,message,(DWORD)strlen(message),&done,0);WriteFile(f,"\r\n",2,&done,0);CloseHandle(f);}
+}
+static void tick(void) {
+    DWORD now=GetTickCount();
+    if(now-last_tick<150) return;
+    last_tick=now;
+    if(main_thread && main_thread!=GetCurrentThreadId()) return;
+    if(!is_worker()) return;
+    if(!GetModuleHandleA("Qt5Widgets.dll")) return;
+    if(!booted) {
+        HomeFn home;
+        InitFn initialize;
+        SaveThreadFn save;
+        booted=1;
+        python_module=LoadLibraryW(L"@PY38@\\python38.dll");
+        if(!python_module){note("python38.dll failed to load");return;}
+        home=(HomeFn)GetProcAddress(python_module,"Py_SetPythonHome");
+        initialize=(InitFn)GetProcAddress(python_module,"Py_InitializeEx");
+        py_run=(RunFn)GetProcAddress(python_module,"PyRun_SimpleString");
+        gil_ensure=(GilFn)GetProcAddress(python_module,"PyGILState_Ensure");
+        gil_release=(ReleaseFn)GetProcAddress(python_module,"PyGILState_Release");
+        save=(SaveThreadFn)GetProcAddress(python_module,"PyEval_SaveThread");
+        if(!home||!initialize||!py_run||!gil_ensure||!gil_release||!save){note("missing Python API");py_run=0;return;}
+        home(L"@PY38@");
+        initialize(0);
+        if(py_run("import sys\nsys.path[:0] = [r'@BRIDGE@\\runtime38', r'@BRIDGE@\\native']\nimport bridge_inprocess\nbridge_inprocess.start()\n")) {
+            note("Python bootstrap failed");py_run=0;
+        } else note("Python/Qt bootstrap ready");
+        save();
+    }
+}
+
+typedef uintptr_t (*Slot)(void*,uintptr_t,uintptr_t,uintptr_t);
+typedef struct { Slot* table; } Tool;
+static uintptr_t zero(void* self,uintptr_t a,uintptr_t b,uintptr_t c){return 0;}
+static uintptr_t one(void* self,uintptr_t a,uintptr_t b,uintptr_t c){return 1;}
+static uintptr_t tier(void* self,uintptr_t a,uintptr_t b,uintptr_t c){return 3;}
+static uintptr_t build(void* self,uintptr_t a,uintptr_t b,uintptr_t c){return 2;}
+static uintptr_t dependencies(void* self,uintptr_t a,uintptr_t b,uintptr_t c){static void* empty[2]={0,0};return (uintptr_t)empty;}
+static uintptr_t create(void* self,uintptr_t a,uintptr_t b,uintptr_t c){main_thread=GetCurrentThreadId();note("CreateTool");return 1;}
+static uintptr_t frame(void* self,uintptr_t a,uintptr_t b,uintptr_t c){tick();return 0;}
+static uintptr_t show(void* self,uintptr_t a,uintptr_t b,uintptr_t c){note("Show (no UI)");tick();return 0;}
+static uintptr_t shutdown(void* self,uintptr_t a,uintptr_t b,uintptr_t c){note("Shutdown");py_run=0;return 0;}
+static Slot slots[]={
+    one,zero,zero,one,shutdown,zero,dependencies,tier,zero,zero,build,
+    create,zero,frame,zero,zero,zero,show,zero,zero,one,zero,zero,zero
+};
+static Tool tool={slots};
+__declspec(dllexport) void* CreateInterface(const char* name,int* code){
+    note("CreateInterface");
+    int ok=name && !strcmp(name,"ToolSystem2_001");
+    if(code)*code=ok?0:1;
+    return ok?&tool:0;
+}
+__declspec(dllexport) int InstallSchemaBindings(const char* name,void* value){return 1;}
+__declspec(dllexport) int GetResourceManifestCount(void){return 0;}
+__declspec(dllexport) void GetResourceManifests(void* a,void* b,void* c){}
+__declspec(dllexport) const char* S2fmMcpVersion(void){return "0.2.0-probe";}
+BOOL WINAPI DllMain(HINSTANCE h,DWORD reason,LPVOID reserved){if(reason==DLL_PROCESS_ATTACH)note("DLL attached");return TRUE;}

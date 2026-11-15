@@ -1,0 +1,287 @@
+"""Read-only, bounded discovery of native hero and sequence controls.
+
+These functions run on the Qt thread in our private S2FM worker. Discovery is
+not evidence that a model was imported or a sequence applied.
+"""
+from pathlib import Path
+import re
+from PySide2 import QtCore, QtGui, QtWidgets
+
+
+def _class(obj):
+    return obj.metaObject().className()
+
+
+def _methods(obj):
+    meta = obj.metaObject()
+    return [bytes(meta.method(i).methodSignature()).decode('utf-8', errors='replace')
+            for i in range(meta.methodOffset(), meta.methodCount())]
+
+
+def _rows(view, limit=30):
+    model = view.model()
+    if model is None:
+        return []
+    root = view.rootIndex()
+    result = []
+    count = model.rowCount(root)
+    for row in range(min(count, limit)):
+        index = model.index(row, 0, root)
+        result.append({'row': row, 'text': str(model.data(
+            index, QtCore.Qt.DisplayRole)),
+            'children': model.rowCount(index),
+            'selected': bool(view.selectionModel() and view.selectionModel().isSelected(index))})
+    return result
+
+
+def _view(view):
+    model = view.model()
+    root = view.rootIndex()
+    current = view.currentIndex()
+    return {'class': _class(view), 'name': view.objectName(), 'visible': view.isVisible(),
+            'enabled': view.isEnabled(), 'methods': _methods(view),
+            'model_class': _class(model) if model is not None else None,
+            'rows': model.rowCount(root) if model is not None else 0,
+            'current_row': current.row() if current.isValid() else None,
+            'current_text': str(current.data()) if current.isValid() else None,
+            'items': _rows(view)}
+
+
+def inspect(request, app, objects):
+    """Inspect selected models, set tree, available actions and modal state."""
+    import shiboken2
+    windows = [o for o in QtWidgets.QApplication.topLevelWidgets()
+               if shiboken2.isValid(o) and o.isVisible()]
+    summaries = []
+    for window in windows:
+        if _class(window) != 'CQSFMMainWindow' and window.windowTitle() != 'Model Browser':
+            continue
+        views = [_view(v) for v in window.findChildren(QtWidgets.QAbstractItemView)
+                 if v.isVisible() or _class(v) in ('CQAssetTable', 'CQAnimationSetControlTree')]
+        summaries.append({'class': _class(window), 'title': window.windowTitle(),
+                          'modified': window.isWindowModified(), 'methods': _methods(window),
+                          'views': views,
+                          'controls': [{'class': _class(c), 'name': c.objectName(),
+                                        'text': c.text(), 'visible': c.isVisible(),
+                                        'enabled': c.isEnabled()}
+                                       for c in window.findChildren(QtWidgets.QAbstractButton)]})
+    actions = []
+    for action in objects():
+        if not shiboken2.isValid(action) or not isinstance(action, QtWidgets.QAction):
+            continue
+        text = action.text()
+        if not any(term in text.casefold() for term in ('sequence', 'animation', 'model', 'import')):
+            continue
+        parents = []
+        parent = action.parent()
+        while parent is not None:
+            parents.append(_class(parent) + ':' + parent.objectName())
+            parent = parent.parent()
+        if not any(p.startswith('CQSFMMainWindow:') for p in parents):
+            continue
+        actions.append({'text': text, 'enabled': action.isEnabled(), 'parents': parents})
+    return {'windows': summaries, 'actions': actions,
+            'other_visible_windows': [{'class': _class(w), 'title': w.windowTitle()}
+                                      for w in windows if _class(w) != 'CQSFMMainWindow'
+                                      and w.windowTitle() != 'Model Browser'],
+            'discovery_only': True}
+
+
+
+
+def dispatch(request, app, objects):
+    """Experimental native operations: scheduled/accepted never means imported."""
+    operation = request.get('operation')
+    if operation == 'hero_inspect':
+        return inspect(request, app, objects)
+    if operation == 'hero_cancel_sequence':
+        dialogs = [d for d in QtWidgets.QApplication.topLevelWidgets() if d.windowTitle() == 'Import Sequence' and d.isVisible()]
+        if len(dialogs) != 1:
+            raise ValueError('Import Sequence dialog unavailable')
+        dialogs[0].reject()
+        return {'cancelled': True}
+    if operation == 'hero_close_menu':
+        menus = [w for w in QtWidgets.QApplication.topLevelWidgets() if isinstance(w, QtWidgets.QMenu) and w.isVisible()]
+        if len(menus) != 1 or not any(a.text() == 'Import' and a.menu() for a in menus[0].actions()):
+            raise ValueError('Unique animation-set context menu unavailable')
+        menus[0].close()
+        return {'closed': True}
+    if operation == 'hero_menu_import_sequence':
+        menus = [w for w in QtWidgets.QApplication.topLevelWidgets() if isinstance(w, QtWidgets.QMenu) and w.isVisible()]
+        parents = [a for m in menus for a in m.actions() if a.text() == 'Import' and a.menu()]
+        actions = [a for p in parents for a in p.menu().actions() if a.text() == 'Sequence' and a.isEnabled()]
+        if len(actions) != 1:
+            raise ValueError('Import > Sequence is unavailable or ambiguous')
+        QtCore.QTimer.singleShot(0, actions[0].trigger)
+        return {'import_sequence_scheduled': True, 'sequence_imported': False}
+    if operation == 'hero_menu_info':
+        menus = [w for w in QtWidgets.QApplication.topLevelWidgets() if isinstance(w, QtWidgets.QMenu) and w.isVisible()]
+        def entries(menu):
+            return [{'text': a.text(), 'enabled': a.isEnabled(), 'submenu': entries(a.menu()) if a.menu() else []} for a in menu.actions()]
+        return {'menus': [entries(m) for m in menus]}
+    if operation in ('hero_sequence_select', 'hero_sequence_accept'):
+        dialogs = [d for d in QtWidgets.QApplication.topLevelWidgets() if d.windowTitle() == 'Import Sequence' and d.isVisible()]
+        if len(dialogs) != 1:
+            raise ValueError('Import Sequence dialog unavailable')
+        dialog = dialogs[0]
+        views = [v for v in dialog.findChildren(QtWidgets.QTreeView)
+                 if v.model() and _class(v.model()) == 'CQSequenceListFilterProxyModel']
+        if len(views) != 1:
+            raise ValueError('Sequence list unavailable')
+        view = views[0]; model = view.model(); root = view.rootIndex()
+        name = str(request.get('sequence', ''))
+        indexes = [model.index(r, 0, root) for r in range(model.rowCount(root))
+                   if str(model.data(model.index(r, 0, root), QtCore.Qt.DisplayRole)) == name]
+        if len(indexes) != 1:
+            raise ValueError('Exact sequence missing or ambiguous')
+        index = indexes[0]
+        if operation == 'hero_sequence_select':
+            view.selectionModel().setCurrentIndex(index, QtCore.QItemSelectionModel.ClearAndSelect | QtCore.QItemSelectionModel.Rows)
+            return {'sequence': name, 'selection_requested': True}
+        if not view.currentIndex().isValid() or str(view.currentIndex().data()) != name:
+            raise ValueError('Exact requested sequence is not current')
+        buttons = [b for b in dialog.findChildren(QtWidgets.QPushButton) if b.text() == 'OK' and b.isEnabled()]
+        if len(buttons) != 1:
+            raise ValueError('Sequence confirmation unavailable')
+        QtCore.QTimer.singleShot(0, buttons[0].click)
+        return {'sequence': name, 'accept_scheduled': True, 'sequence_imported': False}
+    if operation == 'hero_sequence_list':
+        dialogs = [d for d in QtWidgets.QApplication.topLevelWidgets() if d.windowTitle() == 'Import Sequence' and d.isVisible()]
+        if len(dialogs) != 1:
+            raise ValueError('Import Sequence dialog unavailable')
+        dialog = dialogs[0]
+        views = [v for v in dialog.findChildren(QtWidgets.QTreeView)
+                 if v.model() and _class(v.model()) == 'CQSequenceListFilterProxyModel']
+        if len(views) != 1:
+            raise ValueError('Sequence list unavailable')
+        model = views[0].model(); root = views[0].rootIndex()
+        total = model.rowCount(root)
+        offset = int(request.get('offset', 0)); limit = int(request.get('limit', 100))
+        if offset < 0 or not 1 <= limit <= 500:
+            raise ValueError('Invalid sequence page')
+        names = [str(model.data(model.index(r, 0, root), QtCore.Qt.DisplayRole))
+                 for r in range(offset, min(total, offset + limit))]
+        return {'sequences': names, 'offset': offset, 'total': total}
+    if operation == 'hero_sequence_info':
+        dialogs = [d for d in QtWidgets.QApplication.topLevelWidgets() if d.windowTitle() == 'Import Sequence' and d.isVisible()]
+        if len(dialogs) != 1:
+            raise ValueError('Import Sequence dialog unavailable')
+        d = dialogs[0]
+        return {'views': [_view(v) for v in d.findChildren(QtWidgets.QTreeView)],
+                'edits': [{'text': e.text(), 'class': _class(e)} for e in d.findChildren(QtWidgets.QLineEdit)],
+                'buttons': [{'text': b.text(), 'enabled': b.isEnabled()} for b in d.findChildren(QtWidgets.QPushButton)]}
+    if operation == 'hero_show_animation_editor':
+        windows = [w for w in QtWidgets.QApplication.topLevelWidgets() if _class(w) == 'CQSFMMainWindow']
+        if len(windows) != 1:
+            raise ValueError('SFM window unavailable')
+        bars = [t for t in windows[0].findChildren(QtWidgets.QTabBar)
+                if t.isVisible() and 'Animation Set Editor' in [t.tabText(i) for i in range(t.count())]]
+        if len(bars) != 1:
+            raise ValueError('Animation Set Editor tab unavailable')
+        bar = bars[0]
+        index = [bar.tabText(i) for i in range(bar.count())].index('Animation Set Editor')
+        bar.setCurrentIndex(index)
+        return {'selected_tab': bar.tabText(bar.currentIndex())}
+    if operation == 'hero_tab_info':
+        windows = [w for w in QtWidgets.QApplication.topLevelWidgets()
+                   if _class(w) == 'CQSFMMainWindow']
+        if len(windows) != 1:
+            raise ValueError('SFM window unavailable')
+        return {'tabs': [{'class': _class(t), 'name': t.objectName(),
+                          'visible': t.isVisible(), 'current': t.currentIndex(),
+                          'labels': [t.tabText(i) for i in range(t.count())]}
+                         for t in windows[0].findChildren(QtWidgets.QTabBar)]}
+
+    if operation not in ('hero_select_asset', 'hero_accept_asset', 'hero_list_view', 'hero_select_set', 'hero_open_sequence'):
+        raise ValueError('Unsupported hero operation: ' + str(operation))
+    scenes = [w for w in QtWidgets.QApplication.topLevelWidgets()
+              if _class(w) == 'CQSFMMainWindow' and w.isVisible()]
+    if len(scenes) != 1:
+        raise ValueError('A single MCP_Copies document must be open')
+    path = Path(scenes[0].windowTitle().split('[*]')[0]).resolve()
+    copies = Path(r'@PROJECT@\MCP_Copies').resolve()
+    if copies not in path.parents or path.suffix.lower() != '.dmx' or not path.is_file():
+        raise ValueError('A single existing MCP_Copies document must be open')
+    if operation in ('hero_select_set', 'hero_open_sequence'):
+        trees = [v for v in scenes[0].findChildren(QtWidgets.QAbstractItemView)
+                 if _class(v) == 'CQAnimationSetControlTree']
+        if len(trees) != 1:
+            raise ValueError('Animation set tree is ambiguous')
+        tree = trees[0]
+        model = tree.model()
+        root = tree.rootIndex()
+        target = str(request.get('name', ''))
+        matches = [model.index(r, 0, root) for r in range(model.rowCount(root))
+                   if str(model.data(model.index(r, 0, root))) == target]
+        if len(matches) != 1:
+            raise ValueError('Animation set absent or ambiguous')
+        index = matches[0]
+        if operation == 'hero_select_set':
+            # Selecting may rebuild the tree synchronously. Do not dereference
+            # the old view afterward; inspect the newly created tree separately.
+            tree.selectionModel().setCurrentIndex(index, QtCore.QItemSelectionModel.ClearAndSelect |
+                                                   QtCore.QItemSelectionModel.Rows)
+            return {'set': target, 'selection_requested': True}
+        if not tree.selectionModel().isSelected(index):
+            raise ValueError('Select the target animation set first')
+        rect = tree.visualRect(index)
+        if not tree.isVisible() or not rect.isValid():
+            raise ValueError('Animation set tree must be visible')
+        window = scenes[0]
+        def open_menu():
+            if not window.isVisible():
+                return
+            pos = rect.center()
+            event = QtGui.QContextMenuEvent(QtGui.QContextMenuEvent.Other, pos,
+                                            tree.viewport().mapToGlobal(pos))
+            QtWidgets.QApplication.sendEvent(tree.viewport(), event)
+        QtCore.QTimer.singleShot(0, open_menu)
+        return {'set': target, 'context_menu_scheduled': True, 'sequence_imported': False,
+                'native_method': 'Qt viewport context-menu event (Other), no OS input'}
+    browsers = [w for w in QtWidgets.QApplication.topLevelWidgets()
+                if w.windowTitle() == 'Model Browser' and w.isVisible()]
+    if len(browsers) != 1:
+        raise ValueError('A single Model Browser must be open')
+    browser = browsers[0]
+    tables = [v for v in browser.findChildren(QtWidgets.QAbstractItemView)
+              if _class(v) == 'CQAssetTable']
+    if len(tables) != 1:
+        raise ValueError('Model asset table is ambiguous')
+    table = tables[0]
+    if operation == 'hero_list_view':
+        buttons = [b for b in browser.findChildren(QtWidgets.QRadioButton) if b.text() == 'List' and b.isVisible()]
+        if len(buttons) != 1:
+            raise ValueError('List view control unavailable')
+        buttons[0].click()
+        return {'list_view_selected': buttons[0].isChecked()}
+    buttons = [b for b in browser.findChildren(QtWidgets.QRadioButton) if b.text() == 'List' and b.isVisible()]
+    if len(buttons) != 1 or not buttons[0].isChecked() or not table.isVisible():
+        raise ValueError('Switch Model Browser to List view first')
+    if operation == 'hero_select_asset':
+        asset = str(request.get('asset', '')).replace('\\', '/')
+        if not re.fullmatch(r'models/[A-Za-z0-9_./-]+\.vmdl', asset) or '..' in asset.split('/'):
+            raise ValueError('Expected a model asset path')
+        model = table.model()
+        root = table.rootIndex()
+        matches = [model.index(row, 0, root) for row in range(model.rowCount(root))
+                   if str(model.data(model.index(row, 0, root), QtCore.Qt.DisplayRole)) == asset]
+        if len(matches) != 1:
+            raise ValueError('Exact asset absent or ambiguous; wait for the filter to finish')
+        index = matches[0]
+        selection = table.selectionModel()
+        selection.setCurrentIndex(index, QtCore.QItemSelectionModel.ClearAndSelect |
+                                  QtCore.QItemSelectionModel.Rows)
+        return {'asset': asset, 'row': index.row(), 'selected': selection.isSelected(index),
+                'current': str(table.currentIndex().data()), 'imported': False}
+    current = table.currentIndex()
+    expected = str(request.get('asset', '')).replace('\\', '/')
+    if not current.isValid() or str(current.data()) != expected or not table.selectionModel().isSelected(current):
+        raise ValueError('Exact requested asset is not selected')
+    page = table.parent()
+    while page is not None and _class(page) != 'CQAssetBrowserPage':
+        page = page.parent()
+    if page is None or not hasattr(page, 'OnAccepted'):
+        raise ValueError('Native browser page accept command unavailable')
+    QtCore.QTimer.singleShot(0, page.OnAccepted)
+    return {'asset': expected, 'accept_scheduled': True, 'imported': False,
+            'native_method': 'CQAssetBrowserPage.OnAccepted()'}

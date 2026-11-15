@@ -1,0 +1,51 @@
+"""Add a simple prop and transform channels to an existing single-shot DMX graph."""
+import json
+import math
+import re
+import uuid
+
+def add_prop(text, shot, name, asset, position, quaternion, blocks, attr):
+    if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{0,47}',name):raise ValueError('Use a short ASCII object name')
+    if not re.fullmatch(r'models/[A-Za-z0-9_./-]+\.vmdl',asset) or '..' in asset.split('/'):raise ValueError('Invalid model asset')
+    if len(position)!=3 or len(quaternion)!=4 or any(not math.isfinite(v) or abs(v)>1e6 for v in position+quaternion):raise ValueError('Invalid transform')
+    norm=math.sqrt(sum(v*v for v in quaternion))
+    if norm<1e-6:raise ValueError('Zero quaternion')
+    quaternion=[v/norm for v in quaternion]
+    if any(attr(b,'name')==name for _,_,b in blocks(text,'DmeGameModel')):raise ValueError('Object name already exists')
+    shots=[(a,b,x) for a,b,x in blocks(text,'DmeFilmClip') if attr(x,'name')==shot]
+    if len(shots)!=1:raise ValueError('Shot missing or ambiguous')
+    start,end,body=shots[0]
+    scenes=[(a,b,x) for a,b,x in blocks(body,'DmeDag') if attr(x,'name')=='scene']
+    clips=list(blocks(body,'DmeChannelsClip'))
+    if len(scenes)!=1 or len(clips)!=1:raise ValueError('Requires one scene DAG and one existing animation clip in the shot')
+    frame=next((x for _,_,x in blocks(clips[0][2],'DmeTimeFrame')),None)
+    if frame is None or float(attr(frame,'scale') or '1')!=1:raise ValueError('Only animation clips with time scale 1 are supported')
+    raw_start=float(attr(frame,'offset') or '0')-float(attr(frame,'start') or '0')
+    ids={k:str(uuid.uuid4()) for k in ['model','transform','animset','control','group','p','o']}
+    def q(value):return json.dumps(str(value))
+    def scalar(key,kind,value):return f'{q(key)} {q(kind)} {q(value)}\n'
+    def ref(key,identifier):return scalar(key,'element',identifier)
+    def array(key,values):return f'{q(key)} "element_array"\n[\n'+',\n'.join('"element" '+q(v) for v in values)+'\n]\n'
+    def element(kind,identifier,content):return q(kind)+'\n{\n'+scalar('id','elementid',identifier)+content+'}\n'
+    def vector(v):return ' '.join(format(x,'.9g') for x in v)
+    extra=element('DmeTransform',ids['transform'],scalar('name','string',name+'_transform')+scalar('position','vector3',vector(position))+scalar('orientation','quaternion',vector(quaternion)))
+    extra+=element('DmeGameModel',ids['model'],scalar('name','string',name)+ref('transform',ids['transform'])+ref('shape','')+scalar('visible','bool',1)+array('children',[])+scalar('modelName','string',asset)+scalar('skin','int',0)+scalar('meshGroupMask','uint64','0xffffffffffffffff')+array('bones',[])+array('globalFlexControllers',[])+scalar('computeBounds','bool',1)+scalar('evaluateProceduralBones','bool',1))
+    extra+=element('DmeTransformControl',ids['control'],scalar('name','string',name+'_root')+scalar('valuePosition','vector3',vector(position))+scalar('valueOrientation','quaternion',vector(quaternion))+ref('positionChannel',ids['p'])+ref('orientationChannel',ids['o']))
+    extra+=element('DmeControlGroup',ids['group'],scalar('name','string',name)+array('children',[])+array('controls',[ids['control']])+scalar('groupColor','color','200 200 200 255')+scalar('controlColor','color','200 200 200 255')+scalar('visible','bool',1)+scalar('selectable','bool',1)+scalar('snappable','bool',1))
+    extra+=element('DmeAnimationSet',ids['animset'],scalar('name','string',name)+array('controls',[ids['control']])+array('operators',[])+array('presetGroups',[])+ref('rootControlGroup',ids['group'])+ref('gameModel',ids['model']))
+    for key,kind,value,field in [('p','Vector3',position,'position'),('o','Quaternion',quaternion,'orientation')]:
+        lower=kind.lower()
+        layer=element('Dme'+kind+'LogLayer',str(uuid.uuid4()),'"times" "time_array" [ '+q(format(raw_start,'.4f'))+' ]\n"curvetypes" "int_array" []\n"values" "'+lower+'_array" [ '+q(vector(value))+' ]\n"compressed" "binary" ""\n')
+        log=element('Dme'+kind+'Log',str(uuid.uuid4()),'"layers" "element_array" [\n'+layer+']\n'+ref('curveinfo','')+scalar('usedefaultvalue','bool',0)+scalar('defaultvalue',lower,vector(value)))
+        extra+=element('DmeChannel',ids[key],scalar('name','string',name+'_'+field)+ref('fromElement',ids['control'])+scalar('fromAttribute','string','valuePosition' if key=='p' else 'valueOrientation')+scalar('fromIndex','int',0)+ref('toElement',ids['transform'])+scalar('toAttribute','string',field)+scalar('toIndex','int',0)+scalar('mode','int',3)+'"log" '+log)
+    # Insert links at known array openings, preserving all existing graph IDs and data.
+    edits=[]
+    def insert_link(offset,block,key,links):
+        match=re.search(r'"'+key+r'"\s+"element_array"\s*\[',block)
+        if not match:raise ValueError('Required graph array missing: '+key)
+        edits.append((offset+match.end(),'\n'+',\n'.join('"element" '+q(i) for i in links)+',\n'))
+    insert_link(scenes[0][0],scenes[0][2],'children',[ids['model']])
+    insert_link(0,body,'animationSets',[ids['animset']])
+    insert_link(clips[0][0],clips[0][2],'channels',[ids['p'],ids['o']])
+    for index,addition in sorted(edits,reverse=True):body=body[:index]+addition+body[index:]
+    return text[:start]+body+text[end:]+'\n'+extra,{'object':name,'model':asset,'position_channel':name+'_position','orientation_channel':name+'_orientation','raw_time_at_shot_start':raw_start}

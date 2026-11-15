@@ -1,0 +1,8 @@
+LIBRARY s2fm_mcp.dll
+
+EXPORTS
+CreateInterface
+GetResourceManifestCount
+GetResourceManifests
+InstallSchemaBindings
+S2fmMcpVersion

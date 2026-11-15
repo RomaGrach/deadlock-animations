@@ -1,0 +1,404 @@
+"""Explicit S2FM Qt operations. Run only in our own private worker Qt thread.
+
+An action being scheduled is not proof of a resulting scene change. The caller
+must inspect the resulting document and save/verify it separately.
+"""
+from pathlib import Path
+import json
+import re
+from PySide2 import QtCore, QtWidgets
+import shiboken2
+
+ROOT = Path(r'@PROJECT@').resolve()
+COPIES = (ROOT / 'MCP_Copies').resolve()
+
+CREATE = {
+    'camera': 'Create Animation Set For New Camera',
+    'projected_light': 'Create Animation Set For New Projected Light',
+    'point_light': 'Create Animation Set For New Point Light',
+    'directional_light': 'Create Animation Set For New Directional Light',
+    'spot_light': 'Create Animation Set For New Spot Light',
+    'orthographic_light': 'Create Animation Set For New Orthographic Light',
+    'particle': 'Create Animation Set For New Particle System',
+}
+TRANSPORT = {
+    'first_frame': 'First Frame',
+    'previous_frame': 'Previous Frame',
+    'next_frame': 'Next Frame',
+    'last_frame': 'Last Frame',
+    'previous_clip': 'Previous Clip',
+    'next_clip': 'Next Clip',
+    'toggle_play': 'Play',
+}
+_STATUS_PROPERTY = 'codex_scene_save_status'
+_SEEK_PROPERTY = 'codex_scene_seek_status'
+
+
+def _get_save_status(app):
+    value = app.property(_STATUS_PROPERTY)
+    return json.loads(str(value)) if value else {'state': 'idle'}
+
+
+def _set_save_status(app, value):
+    app.setProperty(_STATUS_PROPERTY, json.dumps(value))
+
+
+def _get_seek_status(app):
+    value = app.property(_SEEK_PROPERTY)
+    return json.loads(str(value)) if value else {'state': 'idle'}
+
+
+def _set_seek_status(app, value):
+    app.setProperty(_SEEK_PROPERTY, json.dumps(value))
+
+
+def _main_window():
+    windows = [o for o in QtWidgets.QApplication.topLevelWidgets()
+               if shiboken2.isValid(o) and o.metaObject().className() == 'CQSFMMainWindow']
+    if len(windows) != 1:
+        raise ValueError('A unique private SFM main window is required')
+    return windows[0]
+
+
+def _working_document(window):
+    path = Path(window.windowTitle().split('[*]')[0]).resolve()
+    if COPIES not in path.parents or path.suffix.casefold() != '.dmx' or not path.is_file():
+        raise ValueError('Operation requires an existing MCP_Copies document')
+    return path
+
+
+def _no_dialogs():
+    if any(shiboken2.isValid(o) and isinstance(o, QtWidgets.QDialog) and o.isVisible()
+           for o in QtWidgets.QApplication.topLevelWidgets()):
+        raise ValueError('Resolve the existing private worker dialog first')
+
+
+def _find_action(objects, text, owner_class):
+    matches = []
+    for action in objects():
+        if not shiboken2.isValid(action) or not isinstance(action, QtWidgets.QAction):
+            continue
+        if action.text() != text or not action.isEnabled():
+            continue
+        parent = action.parent()
+        while parent is not None and parent.metaObject().className() != owner_class:
+            parent = parent.parent()
+        if parent is not None:
+            matches.append(action)
+    if len(matches) != 1:
+        raise ValueError('Expected one enabled native action: ' + text)
+    return matches[0]
+
+
+def _time_labels(window):
+    return [{'name': o.objectName(), 'text': o.text()}
+            for o in window.findChildren(QtWidgets.QLabel)
+            if o.metaObject().className() == 'CQSFMTimeLabel']
+
+
+def _transport_button(window, tooltip):
+    matches = [o for o in window.findChildren(QtWidgets.QAbstractButton)
+               if shiboken2.isValid(o) and o.isVisible() and o.isEnabled()
+               and o.toolTip() == tooltip]
+    if len(matches) != 1:
+        raise ValueError('Transport button unavailable or ambiguous: ' + tooltip)
+    return matches[0]
+
+
+def _play_state(window):
+    matches = [o for o in window.findChildren(QtWidgets.QAbstractButton)
+               if shiboken2.isValid(o) and o.isVisible() and o.isEnabled()
+               and o.toolTip() in ('Play', 'Pause')]
+    if len(matches) != 1:
+        raise ValueError('Play/Pause control unavailable or ambiguous')
+    button = matches[0]
+    tip = button.toolTip()
+    playing = tip == 'Pause' or (button.isCheckable() and button.isChecked())
+    return button, {'tooltip': tip, 'checkable': button.isCheckable(),
+                    'checked': button.isChecked(), 'playing': playing}
+
+
+def _seek_step(app, window, frame, completed):
+    """Step cooperatively on the Qt thread without OS input or a long UI block."""
+    try:
+        if not shiboken2.isValid(window):
+            raise ValueError('SFM window was closed during frame seek')
+        _no_dialogs()
+        for _ in range(min(20, frame - completed)):
+            _transport_button(window, 'Next Frame').click()
+            completed += 1
+        state = 'complete' if completed == frame else 'running'
+        _set_seek_status(app, {'state': state, 'requested_frame': frame,
+                               'next_frame_presses': completed,
+                               'time_labels': _time_labels(window),
+                               'note': 'Button presses are not an independent measurement of timeline time.'})
+        if state == 'running':
+            QtCore.QTimer.singleShot(1, lambda: _seek_step(app, window, frame, completed))
+    except Exception as exc:
+        _set_seek_status(app, {'state': 'error', 'requested_frame': frame,
+                               'next_frame_presses': completed, 'error': str(exc)})
+
+
+def _inspect_views(window):
+    output = []
+    budget = [300]
+    for view in window.findChildren(QtWidgets.QAbstractItemView):
+        model = view.model()
+        if model is None or view.metaObject().className() not in (
+                'CQAnimationSetControlTree', 'CQPropertyEditorTreeView'):
+            continue
+        def rows(parent, depth):
+            result = []
+            count = QtCore.QAbstractItemModel.rowCount(model, parent)
+            for row in range(min(count, 60)):
+                if budget[0] <= 0:
+                    break
+                budget[0] -= 1
+                index = QtCore.QAbstractItemModel.index(model, row, 0, parent)
+                columns = QtCore.QAbstractItemModel.columnCount(model, parent)
+                values = [str(QtCore.QAbstractItemModel.data(
+                    model, QtCore.QAbstractItemModel.index(model, row, col, parent),
+                    QtCore.Qt.DisplayRole)) for col in range(min(columns, 5))]
+                item = {'row': row, 'values': values}
+                if depth < 2:
+                    item['children'] = rows(index, depth + 1)
+                result.append(item)
+            return result
+        output.append({'class': view.metaObject().className(), 'name': view.objectName(),
+                       'visible': view.isVisible(), 'rows': rows(QtCore.QModelIndex(), 0)})
+    return output
+
+
+def _particle_browser():
+    matches = [o for o in QtWidgets.QApplication.topLevelWidgets()
+               if shiboken2.isValid(o) and o.isVisible() and o.metaObject().className() == 'CQAssetBrowserMainWnd'
+               and o.windowTitle() == 'Particle Definition Browser']
+    if len(matches) != 1:
+        raise ValueError('Particle Definition Browser is unavailable or ambiguous')
+    return matches[0]
+
+
+def _particle_table(browser):
+    matches = [o for o in browser.findChildren(QtWidgets.QAbstractItemView)
+               if shiboken2.isValid(o) and o.metaObject().className() == 'CQAssetTable']
+    if len(matches) != 1:
+        raise ValueError('Particle asset table is unavailable or ambiguous')
+    return matches[0]
+
+
+def _particle_list_controls(browser):
+    buttons = [o for o in browser.findChildren(QtWidgets.QRadioButton)
+               if shiboken2.isValid(o) and o.isVisible() and o.text() == 'List']
+    if len(buttons) != 1:
+        raise ValueError('Particle browser List view control is unavailable or ambiguous')
+    return buttons[0]
+
+
+def _particle_list_context(browser):
+    button = _particle_list_controls(browser)
+    if not button.isChecked():
+        raise ValueError('Switch the particle browser to List view first')
+    table = _particle_table(browser)
+    if not table.isVisible():
+        raise ValueError('Particle asset table is not visible')
+    # Qt may rebuild child widgets when view/selection changes. Retain each
+    # Python wrapper, and do not reuse these references after a mutation.
+    parents = [browser, table]
+    obj = table.parent()
+    while obj is not None:
+        if not shiboken2.isValid(obj):
+            raise ValueError('Particle browser parent was deleted')
+        parents.append(obj)
+        if obj == browser:
+            break
+        obj = obj.parent()
+    if parents[-1] != browser:
+        raise ValueError('Particle table is outside the browser')
+    model = table.model()
+    selection = table.selectionModel()
+    if model is None or selection is None or not shiboken2.isValid(model) or not shiboken2.isValid(selection):
+        raise ValueError('Particle table model or selection unavailable')
+    parents.extend([model, selection])
+    return table, model, selection, parents
+
+
+def _particle_index(model, root, row):
+    return QtCore.QAbstractItemModel.index(model, row, 0, root)
+
+
+def _particle_text(model, index):
+    return str(QtCore.QAbstractItemModel.data(model, index, QtCore.Qt.DisplayRole))
+
+
+def _accept_save(app, path, attempt=0):
+    """Continue the scheduled Qt Save As, never overwrite an existing file."""
+    try:
+        dialogs = [o for o in QtWidgets.QApplication.topLevelWidgets()
+                   if isinstance(o, QtWidgets.QFileDialog) and o.isVisible()]
+        if not dialogs and attempt < 80:
+            QtCore.QTimer.singleShot(150, lambda: _accept_save(app, path, attempt + 1))
+            return
+        if len(dialogs) != 1:
+            raise ValueError('Save As dialog missing or ambiguous')
+        dialog = dialogs[0]
+        if dialog.acceptMode() != QtWidgets.QFileDialog.AcceptSave:
+            raise ValueError('Unexpected file dialog mode')
+        if path.exists():
+            raise ValueError('Refusing to overwrite an existing output')
+        dialog.setDirectory(str(path.parent))
+        dialog.selectFile(path.name)
+        edit = dialog.findChild(QtWidgets.QLineEdit, 'fileNameEdit')
+        if edit is not None:
+            edit.setText(path.name)
+        _set_save_status(app, {'state': 'accept_scheduled', 'path': str(path)})
+        QtCore.QTimer.singleShot(0, dialog.accept)
+    except Exception as exc:
+        _set_save_status(app, {'state': 'error', 'path': str(path), 'error': str(exc)})
+
+
+def dispatch(request, app, objects):
+    operation = request['operation']
+    if operation == 'scene_seek_status':
+        return _get_seek_status(app)
+    if operation == 'scene_save_status':
+        result = _get_save_status(app)
+        if result.get('path'):
+            path = Path(result['path'])
+            result['file_exists'] = path.is_file()
+            result['bytes'] = path.stat().st_size if path.is_file() else 0
+            if result.get('state') == 'accept_scheduled' and path.is_file():
+                window = _main_window()
+                dialogs = [o for o in QtWidgets.QApplication.topLevelWidgets()
+                           if isinstance(o, QtWidgets.QFileDialog) and o.isVisible()]
+                if not dialogs and not window.isWindowModified():
+                    result['state'] = 'saved_unverified'
+                    result['active_title'] = window.windowTitle()
+                    _set_save_status(app, result)
+        result['note'] = 'A saved file and its content must be independently validated.'
+        return result
+    window = _main_window()
+    if operation == 'scene_time_state':
+        result = {'time_labels': _time_labels(window)}
+        try:
+            _, result['play'] = _play_state(window)
+        except ValueError as exc:
+            result['play_unavailable'] = str(exc)
+        return result
+    if operation == 'scene_inspect':
+        return {'title': window.windowTitle(), 'modified': window.isWindowModified(),
+                'time_labels': _time_labels(window), 'views': _inspect_views(window)}
+    _working_document(window)
+    _no_dialogs()
+    if _get_seek_status(app).get('state') == 'running':
+        raise ValueError('Wait for the active frame seek to finish')
+    if operation == 'scene_seek_frame':
+        frame = request.get('frame')
+        if isinstance(frame, bool) or not isinstance(frame, int) or not 0 <= frame <= 20000:
+            raise ValueError('frame must be an integer from 0 through 20000')
+        play, before = _play_state(window)
+        if before['playing']:
+            play.click()
+            _, after = _play_state(window)
+            if after['playing']:
+                raise ValueError('Could not confirm playback paused before seeking')
+        _transport_button(window, 'First Frame').click()
+        status = {'state': 'running', 'requested_frame': frame, 'next_frame_presses': 0,
+                  'note': 'Frame number denotes requested button presses, not measured timeline time.'}
+        _set_seek_status(app, status)
+        QtCore.QTimer.singleShot(0, lambda: _seek_step(app, window, frame, 0))
+        return status
+    if operation == 'scene_particle_search':
+        browser = _particle_browser()
+        edits = browser.findChildren(QtWidgets.QLineEdit, 'filter_lineedit')
+        if len(edits) != 1:
+            raise ValueError('Particle search control is ambiguous')
+        query = str(request.get('query', ''))
+        if not query or len(query) > 200:
+            raise ValueError('Expected a bounded particle search query')
+        edits[0].setText(query)
+        return {'filter': edits[0].text(), 'results_pending': True}
+    if operation == 'scene_particle_list_view':
+        browser = _particle_browser()
+        button = _particle_list_controls(browser)
+        button.click()
+        return {'list_view_requested': True, 'note': 'Reacquire the rebuilt table on the next call.'}
+    if operation == 'scene_particle_results':
+        browser = _particle_browser()
+        table, model, selection, references = _particle_list_context(browser)
+        root = table.rootIndex()
+        count = QtCore.QAbstractItemModel.rowCount(model, root)
+        assets = [_particle_text(model, _particle_index(model, root, row))
+                  for row in range(min(count, 100))]
+        return {'count': count, 'assets': assets}
+    if operation in ('scene_particle_select', 'scene_particle_accept'):
+        asset = str(request.get('asset', '')).replace('\\', '/')
+        if not re.fullmatch(r'particles/[A-Za-z0-9_./-]+\.vpcf', asset) or '..' in asset.split('/'):
+            raise ValueError('Expected an exact particles/...vpcf asset')
+        browser = _particle_browser()
+        table, model, selection, references = _particle_list_context(browser)
+        root = table.rootIndex()
+        count = QtCore.QAbstractItemModel.rowCount(model, root)
+        rows = [row for row in range(count)
+                if _particle_text(model, _particle_index(model, root, row)) == asset]
+        if len(rows) != 1:
+            raise ValueError('Exact particle asset missing or ambiguous in current results')
+        index = _particle_index(model, root, rows[0])
+        if operation == 'scene_particle_select':
+            selection.setCurrentIndex(index, QtCore.QItemSelectionModel.ClearAndSelect |
+                                      QtCore.QItemSelectionModel.Rows)
+            # Selection may synchronously replace the view; inspect on a separate call.
+            return {'asset': asset, 'selection_requested': True, 'imported': False}
+        if not selection.isSelected(index) or not table.currentIndex().isValid() or _particle_text(model, table.currentIndex()) != asset:
+            raise ValueError('The exact particle asset is not selected')
+        pages = [o for o in references if o.metaObject().className() == 'CQAssetBrowserPage']
+        if len(pages) != 1 or not hasattr(pages[0], 'OnAccepted'):
+            raise ValueError('Native particle browser accept command unavailable')
+        page = pages[0]
+        # Keep the parent wrappers alive until the queued callback executes.
+        QtCore.QTimer.singleShot(0, lambda refs=references: page.OnAccepted() if all(shiboken2.isValid(x) for x in refs) else None)
+        return {'asset': asset, 'accept_scheduled': True, 'imported': False,
+                'native_method': 'CQAssetBrowserPage.OnAccepted()'}
+    if operation == 'scene_particle_cancel':
+        browser = _particle_browser()
+        browser.close()
+        return {'closed': True, 'note': 'No particle was selected by this command.'}
+    if operation == 'scene_create':
+        kind = request.get('kind')
+        if kind not in CREATE:
+            raise ValueError('Unsupported native creation kind')
+        action = _find_action(objects, CREATE[kind], 'CQAnimationSetEditor')
+        QtCore.QTimer.singleShot(0, action.trigger)
+        return {'scheduled': CREATE[kind], 'kind': kind,
+                'note': 'Creation may open a picker; verify the saved scene and render.'}
+    if operation == 'scene_transport':
+        command = request.get('command')
+        if command not in TRANSPORT:
+            raise ValueError('Unsupported transport command')
+        before = _time_labels(window)
+        if command == 'toggle_play':
+            button, play_before = _play_state(window)
+            button.click()
+            _, play_after = _play_state(window)
+            return {'command': command, 'play_before': play_before, 'play_after': play_after,
+                    'time_before': before, 'time_after': _time_labels(window),
+                    'note': 'Playback and tooltip updates may be asynchronous; inspect state again.'}
+        _transport_button(window, TRANSPORT[command]).click()
+        return {'command': command, 'time_before': before, 'time_after': _time_labels(window),
+                'note': 'Timeline may update asynchronously; inspect state again.'}
+    if operation == 'scene_save_as':
+        name = str(request.get('output_name', ''))
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,100}\.dmx', name, re.I):
+            raise ValueError('Use a new ASCII DMX filename')
+        destination = (COPIES / name).resolve()
+        if destination.parent != COPIES or destination.exists():
+            raise ValueError('Output exists or is outside MCP_Copies')
+        if _get_save_status(app).get('state') in ('scheduled', 'accept_scheduled'):
+            raise ValueError('Previous Save As must be checked before another')
+        action = _find_action(objects, 'Save As...', 'CQSFMMainWindow')
+        app.setAttribute(QtCore.Qt.AA_DontUseNativeDialogs, True)
+        status = {'state': 'scheduled', 'path': str(destination)}
+        _set_save_status(app, status)
+        QtCore.QTimer.singleShot(150, lambda: _accept_save(app, destination))
+        QtCore.QTimer.singleShot(0, action.trigger)
+        return status
+    raise ValueError('Unsupported scene operation')

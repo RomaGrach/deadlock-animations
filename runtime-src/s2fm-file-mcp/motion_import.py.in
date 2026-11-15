@@ -1,0 +1,375 @@
+"""Import evaluated skeletal motion into existing S2FM mode-3 bone channels.
+
+Input is trusted normalized motion, not generated poses. Coordinates and local
+rest transforms must describe the actual source rig, including pre-rotations.
+Result is an in-memory DMX edit; save, engine evaluation and visual QA are separate.
+"""
+import bisect
+import math
+import re
+from rig_retarget import _q, _mul, _inv, _rotate, _add, _sub, _bind_references, _ancestor
+from skeleton_pose import SkeletonScene, qslerp, qbetween
+
+MAX_BONES = 512
+MAX_FRAMES = 5000
+MAX_SAMPLES = 1000
+MAX_FRAME_BONE_CELLS = 300000
+
+# Source joints can be Mixamo, common BVH names, or native rig names.
+_SOURCE_ALIASES = {
+    'hips':'pelvis', 'hip':'pelvis', 'pelvis':'pelvis',
+    'spine':'spine_0', 'spine1':'spine_1', 'spine2':'spine_2',
+    'neck':'neck_0', 'head':'head',
+    'leftshoulder':'clavicle_L', 'leftarm':'arm_upper_L',
+    'leftforearm':'arm_lower_L', 'lefthand':'hand_L',
+    'rightshoulder':'clavicle_R', 'rightarm':'arm_upper_R',
+    'rightforearm':'arm_lower_R', 'righthand':'hand_R',
+    'leftupleg':'leg_upper_L', 'leftleg':'leg_lower_L', 'leftfoot':'ankle_L',
+    'rightupleg':'leg_upper_R', 'rightleg':'leg_lower_R', 'rightfoot':'ankle_R',
+}
+_CORE = ['pelvis','spine_0','spine_1','spine_2','spine_3','neck_0','head',
+         'clavicle_L','arm_upper_L','arm_lower_L','hand_L',
+         'clavicle_R','arm_upper_R','arm_lower_R','hand_R',
+         'leg_upper_L','leg_lower_L','ankle_L','leg_upper_R','leg_lower_R','ankle_R']
+_PRIMARY = {'pelvis':'spine_0','spine_0':'spine_1','spine_1':'spine_2',
+    'spine_2':'neck_0','spine_3':'neck_0','neck_0':'head',
+    'clavicle_L':'arm_upper_L','arm_upper_L':'arm_lower_L','arm_lower_L':'hand_L',
+    'clavicle_R':'arm_upper_R','arm_upper_R':'arm_lower_R','arm_lower_R':'hand_R',
+    'leg_upper_L':'leg_lower_L','leg_lower_L':'ankle_L',
+    'leg_upper_R':'leg_lower_R','leg_lower_R':'ankle_R'}
+
+
+def _vector(v, n, label):
+    if not isinstance(v,(list,tuple)) or len(v)!=n or any(isinstance(x,bool) or not isinstance(x,(int,float)) or not math.isfinite(x) for x in v):
+        raise ValueError('Invalid '+label)
+    return tuple(float(x) for x in v)
+
+
+def _name(name):
+    n=re.sub(r'[^a-z0-9]','',str(name).casefold())
+    if n.startswith('mixamorig'):n=n[len('mixamorig'):]
+    return n
+
+
+def _target_name(name):
+    simplified=_name(name)
+    native={_name(n):n for n in _CORE}
+    return _SOURCE_ALIASES.get(simplified, native.get(simplified))
+
+
+def _distance(a,b):
+    return math.sqrt(sum((x-y)**2 for x,y in zip(a,b)))
+
+
+def _motion(motion):
+    if not isinstance(motion,dict):raise ValueError('motion must be a normalized motion dictionary')
+    coord=motion.get('coordinate_system')
+    if coord not in ('three_y_up','source2_z_up'):raise ValueError('Unknown or unspecified source coordinate system')
+    bones=motion.get('bones');frames=motion.get('frames')
+    if not isinstance(bones,list) or not 1<=len(bones)<=MAX_BONES:raise ValueError('Invalid source bone count')
+    if not isinstance(frames,list) or not 2<=len(frames)<=MAX_FRAMES:raise ValueError('Invalid source frame count')
+    if len(bones)*len(frames)>MAX_FRAME_BONE_CELLS:raise ValueError('Source animation exceeds 300000 frame-bone cells')
+    fps=motion.get('fps')
+    if isinstance(fps,bool) or not isinstance(fps,(int,float)) or not math.isfinite(fps) or not 0<fps<=1000:raise ValueError('Invalid source fps')
+    names=[];parents=[];rest=[]
+    for index,b in enumerate(bones):
+        if not isinstance(b,dict) or not isinstance(b.get('name'),str) or not b['name']:raise ValueError('Invalid source bone name')
+        names.append(b['name']);rest.append((_vector(b.get('position'),3,'rest position'),_q(_vector(b.get('quaternion'),4,'rest quaternion'))))
+    if len(set(names))!=len(names):raise ValueError('Source bone names must be unique')
+    ids={name:i for i,name in enumerate(names)}
+    for i,b in enumerate(bones):
+        p=b.get('parent')
+        if p is None or p == -1:parents.append(None)
+        elif isinstance(p,str) and p in ids:parents.append(ids[p])
+        elif isinstance(p,int) and not isinstance(p,bool) and 0<=p<len(bones):parents.append(p)
+        else:raise ValueError('Invalid source parent for '+names[i])
+    for i in range(len(names)):
+        cursor=i;seen=set()
+        while cursor is not None:
+            if cursor in seen:raise ValueError('Source hierarchy contains a cycle')
+            seen.add(cursor);cursor=parents[cursor]
+    times=[];values=[]
+    for frame in frames:
+        if not isinstance(frame,dict):raise ValueError('Invalid motion frame')
+        t=frame.get('time');p=frame.get('positions');r=frame.get('rotations')
+        if isinstance(t,bool) or not isinstance(t,(int,float)) or not math.isfinite(t):raise ValueError('Invalid source time')
+        if not isinstance(p,list) or not isinstance(r,list) or len(p)!=len(names) or len(r)!=len(names):raise ValueError('Frame bone count mismatch')
+        times.append(float(t));values.append([(_vector(a,3,'position'),_q(_vector(b,4,'quaternion'))) for a,b in zip(p,r)])
+    if any(a>=b for a,b in zip(times,times[1:])):raise ValueError('Source times must strictly increase')
+    return names, parents, rest, times, values, coord
+
+
+def _fk(locals_,parents):
+    result={};active=set()
+    def get(i):
+        if i in result:return result[i]
+        if i in active:raise ValueError('Source hierarchy contains a cycle')
+        active.add(i);p,q=locals_[i];parent=parents[i]
+        if parent is not None:
+            pp,pq=get(parent);p=_add(pp,_rotate(pq,p));q=_mul(pq,q)
+        result[i]=(tuple(p),_q(q));active.remove(i);return result[i]
+    for i in range(len(locals_)):get(i)
+    return result
+
+
+def _sample(times,frames,time):
+    if time < times[0]-1e-8 or time > times[-1]+1e-8:raise ValueError('Requested motion interval exceeds source frames')
+    if time<=times[0]:return frames[0]
+    if time>=times[-1]:return frames[-1]
+    i=bisect.bisect_right(times,time)-1;alpha=(time-times[i])/(times[i+1]-times[i])
+    return [(tuple(x+(y-x)*alpha for x,y in zip(a[0],b[0])),tuple(qslerp(a[1],b[1],alpha))) for a,b in zip(frames[i],frames[i+1])]
+
+
+def _parents_as_dict(names, parents):
+    return {i:{'parent':parents[i], 'name':names[i]} for i in range(len(names))}
+
+
+def _mapping(scene,names,parents,mapping):
+    source={name:i for i,name in enumerate(names)}; targets={}
+    for ident,b in scene.bones.items():targets.setdefault(b['name'],[]).append(ident)
+    mapped={};unsupported=[]
+    if mapping is None:
+        has_lower_back = any(_name(name) == 'lowerback' for name in names)
+        for i,name in enumerate(names):
+            token = _name(name)
+            cmu_spine = {'lowerback':'spine_0','spine':'spine_1','spine1':'spine_2'}
+            canonical=cmu_spine.get(token) if has_lower_back and token in cmu_spine else _target_name(name)
+            if canonical is None or canonical not in targets:continue
+            if len(targets[canonical])!=1:raise ValueError('Ambiguous target bone: '+canonical)
+            target=targets[canonical][0]
+            if target in mapped.values():raise ValueError('Ambiguous source candidates for '+canonical)
+            mapped[i]=target
+    else:
+        if not isinstance(mapping,dict) or not mapping:raise ValueError('mapping must be a nonempty source-to-target dictionary')
+        for src,dst in mapping.items():
+            if src not in source:raise ValueError('Source bone missing: '+str(src))
+            mapped[source[src]]=scene.resolve_bone(dst)
+        if len(set(mapped.values()))!=len(mapped):raise ValueError('Mapping must be one-to-one')
+    if not mapped:raise ValueError('No source bones matched the target')
+    for i,t in list(mapped.items()):
+        bone=scene.bones[t]
+        try:
+            if not bone.get('orientation_channel_id'):raise ValueError('no existing orientation channel')
+            scene._log(bone['transform_id'],'orientation')
+        except ValueError as error:
+            if mapping is not None:raise ValueError('Mapped bone unsupported: '+bone['name']+': '+str(error)) from error
+            unsupported.append({'source':names[i],'target':bone['name'],'reason':str(error)});del mapped[i]
+    if not mapped:raise ValueError('No mapped bones have supported mode-3 orientation channels')
+    source_graph=_parents_as_dict(names,parents)
+    for a,ta in mapped.items():
+        for b,tb in mapped.items():
+            if a!=b and _ancestor(source_graph,a,b) != _ancestor(scene.bones,ta,tb):
+                raise ValueError('Source and target mapped hierarchy differ: '+names[a]+' / '+names[b])
+    return mapped,unsupported
+
+
+
+def _align_reference_facing(scene, by_target, source_rest, bind, up_axis):
+    """Match source/target rest left-right axes with a Z-up-preserving yaw."""
+    names={scene.bones[t]['name']:t for t in by_target}
+    candidates=[]
+    for label,left,right in (('shoulders','arm_upper_L','arm_upper_R'),
+                             ('hips','leg_upper_L','leg_upper_R')):
+        if left not in names or right not in names:
+            continue
+        l,r=names[left],names[right]
+        sv=_rotate(up_axis,_sub(source_rest[by_target[l]][0],source_rest[by_target[r]][0]))
+        tv=_sub(bind[l][0],bind[r][0])
+        def horizontal(v):
+            total=math.sqrt(sum(x*x for x in v));horizontal=math.hypot(v[0],v[1])
+            if total<1e-8 or horizontal/total<0.25:
+                raise ValueError('Cannot determine horizontal left-right axis from '+label)
+            return (v[0]/horizontal,v[1]/horizontal)
+        candidates.append((label,horizontal(sv),horizontal(tv)))
+    if not candidates:
+        raise ValueError('Facing alignment requires mapped left and right shoulders or hips')
+    if len(candidates)>1:
+        a,b=candidates[0],candidates[1]
+        for idx,which in ((1,'source'),(2,'target')):
+            if sum(x*y for x,y in zip(a[idx],b[idx]))<0.5:
+                raise ValueError('Inconsistent left-right shoulder and hip orientation in '+which+' rest pose')
+    label,src,dst=candidates[0]
+    yaw=math.atan2(src[0]*dst[1]-src[1]*dst[0],src[0]*dst[0]+src[1]*dst[1])
+    yawq=(0.0,0.0,math.sin(yaw/2),math.cos(yaw/2))
+    return _mul(yawq,up_axis), {'mode':'rest_left_right_yaw','anchor':label,
+        'yaw_degrees':math.degrees(yaw),'source_left_right_xy':src,'target_left_right_xy':dst,
+        'z_up_preserved':True}
+
+def import_motion(text,target_model,motion,start,end,sample_rate=24,source_start=None,
+                  root_translation='scaled',mapping=None,reset_unmapped=True,align_facing=True,
+                  preserve_clavicle_bind=False,align_terminal_hands=False):
+    """Retarget evaluated local motion to a target model; returns (DMX text, details).
+
+    Source frames and rest bones share an explicit coordinate_system. The bone
+    direction alignment reproduces source pose directions at reference, with
+    minimum-swing target twist. Rotations are sampled and baked into existing
+    target channels; unmapped/helper and mode-0 channels are left untouched.
+    """
+    if any(not isinstance(x,(int,float)) or isinstance(x,bool) or not math.isfinite(x) for x in (start,end,sample_rate)) or end<=start or not 1<=sample_rate<=120:
+        raise ValueError('Invalid output interval or sample rate')
+    count=int(math.ceil((end-start)*sample_rate))+1
+    if count>MAX_SAMPLES:raise ValueError('Motion bake exceeds 1000 samples')
+    if root_translation not in ('none','scaled'):raise ValueError('root_translation must be none or scaled')
+    if not isinstance(reset_unmapped,bool):raise ValueError('reset_unmapped must be boolean')
+    if not isinstance(align_facing,bool):raise ValueError('align_facing must be boolean')
+    if not isinstance(preserve_clavicle_bind,bool):raise ValueError('preserve_clavicle_bind must be boolean')
+    if not isinstance(align_terminal_hands,bool):raise ValueError('align_terminal_hands must be boolean')
+    names,parents,rest,times,frames,coord=_motion(motion)
+    source_start=times[0] if source_start is None else source_start
+    if isinstance(source_start,bool) or not isinstance(source_start,(int,float)) or not math.isfinite(source_start):raise ValueError('Invalid source_start')
+    if source_start < times[0]-1e-8 or source_start+(end-start)>times[-1]+1e-8:raise ValueError('Source motion does not cover requested output interval')
+    scene=SkeletonScene(text,target_model); mapped,unsupported=_mapping(scene,names,parents,mapping)
+    timeframe=scene._validate_transform_timeframes([scene.bones[t]['transform_id'] for t in mapped.values()])
+    if timeframe is None:raise ValueError('Target channels have no identifiable shot/timeframe')
+    bind_ids=mapped.values()
+    if preserve_clavicle_bind:
+        bind_ids=set(bind_ids)
+        bind_ids.update(scene.bones[t]['parent'] for t in mapped.values()
+                        if scene.bones[t]['name'] in ('clavicle_L','clavicle_R') and scene.bones[t].get('parent') in scene.bones)
+    bind,provenance=_bind_references(scene,start,bind_ids)
+    source_rest=_fk(rest,parents)
+    axis=(math.sqrt(.5),0.0,0.0,math.sqrt(.5)) if coord=='three_y_up' else (0.0,0.0,0.0,1.0)
+    by_target={target:source for source,target in mapped.items()}
+    if align_facing:
+        axis,facing=_align_reference_facing(scene,by_target,source_rest,bind,axis)
+    else:
+        facing={'mode':'disabled','yaw_degrees':0.0,'z_up_preserved':True}
+    invaxis=_inv(axis)
+    reset_locals={};reset_edits={};reset_skipped=[];mapped_bind_positions={};mapped_position_skipped=[]
+    if reset_unmapped:
+        import scene_authoring as dm
+        import rig_bindpose
+        _,_,model=dm.one(scene.text,'DmeGameModel',scene.model_id)
+        locals_=rig_bindpose.load_bindpose(dm.attr(model,'modelName'))['bones']
+        for ident in by_target:
+            bone=scene.bones[ident]
+            if bone['name']=='pelvis':continue
+            if not bone.get('position_channel_id'):
+                mapped_position_skipped.append({'bone':bone['name'],'reason':'no position channel'});continue
+            try:
+                scene._log(bone['transform_id'],'position')
+                mapped_bind_positions[ident]=locals_[bone['name']]['position']
+            except ValueError as error:
+                mapped_position_skipped.append({'bone':bone['name'],'reason':str(error)})
+        for ident,bone in scene.bones.items():
+            if ident in by_target:continue
+            if bone['transform_id'] in getattr(scene,'_operator_refs',{}):
+                reset_skipped.append({'bone':bone['name'],'reason':'direct operator or constraint'});continue
+            rec=locals_[bone['name']]; fields=[]
+            for field in ('position','orientation'):
+                if not bone.get(field+'_channel_id'):
+                    fields.append(None);continue
+                try:
+                    scene._log(bone['transform_id'],field)
+                    frame=scene._validate_transform_timeframes([bone['transform_id']])
+                    if frame is None or frame != timeframe:raise ValueError('different or missing shot/timeframe')
+                    fields.append(rec['position'] if field=='position' else rec['quaternion'])
+                except ValueError as error:
+                    fields.append(None);reset_skipped.append({'bone':bone['name'],'field':field,'reason':str(error)})
+            if any(v is not None for v in fields):
+                reset_locals[ident]=tuple(fields)
+                reset_edits[ident]=[(start,fields[0],fields[1]),(end,fields[0],fields[1])]
+    canonical={scene.bones[t]['name']:t for t in by_target}
+    corrections={};aligned=[];fallback=[];zero_length=[]
+    for t,si in by_target.items():
+        name=scene.bones[t]['name'];child=canonical.get(_PRIMARY.get(name,''))
+        if preserve_clavicle_bind and name in ('clavicle_L','clavicle_R'):
+            continue
+        if align_terminal_hands and name in ('hand_L','hand_R'):
+            parent=canonical.get('arm_lower_'+name[-1])
+            if parent is None or not _ancestor(scene.bones,parent,t) or not _ancestor(_parents_as_dict(names,parents),by_target[parent],si):
+                raise ValueError('Terminal hand alignment requires mapped forearm ancestor: '+name)
+            src_dir=_rotate(axis,_sub(source_rest[si][0],source_rest[by_target[parent]][0]))
+            dst_dir=_sub(bind[t][0],bind[parent][0])
+            if math.sqrt(sum(x*x for x in src_dir))<1e-8 or math.sqrt(sum(x*x for x in dst_dir))<1e-8:
+                raise ValueError('Terminal hand alignment requires nonzero forearm length: '+name)
+            desired_rest=_mul(qbetween(dst_dir,src_dir),bind[t][1])
+            corrections[t]=_mul(_inv(_mul(axis,source_rest[si][1])),desired_rest)
+            aligned.append(name)
+            continue
+        if child is not None and _ancestor(scene.bones,t,child) and _ancestor(_parents_as_dict(names,parents),si,by_target[child]):
+            src_dir=_rotate(axis,_sub(source_rest[by_target[child]][0],source_rest[si][0]))
+            dst_dir=_sub(bind[child][0],bind[t][0])
+            if math.sqrt(sum(x*x for x in src_dir))<1e-8 or math.sqrt(sum(x*x for x in dst_dir))<1e-8:
+                zero_length.append(name);fallback.append(name);continue
+            desired_rest=_mul(qbetween(dst_dir,src_dir),bind[t][1])
+            corrections[t]=_mul(_inv(_mul(axis,source_rest[si][1])),desired_rest)
+            aligned.append(name)
+        else:fallback.append(name)
+    hips=canonical.get('pelvis')
+    if hips is None:raise ValueError('A mapped pelvis is required to anchor motion')
+    src_hips=by_target[hips]
+    source_leg=target_leg=None;scale=None
+    if root_translation=='scaled':
+        lengths=[]
+        for side in ('L','R'):
+            u=canonical.get('leg_upper_'+side);l=canonical.get('leg_lower_'+side);f=canonical.get('ankle_'+side)
+            if all(x is not None for x in (u,l,f)):
+                sl=_distance(source_rest[by_target[u]][0],source_rest[by_target[l]][0])+_distance(source_rest[by_target[l]][0],source_rest[by_target[f]][0])
+                tl=_distance(bind[u][0],bind[l][0])+_distance(bind[l][0],bind[f][0])
+                if sl>1e-8 and tl>1e-8:lengths.append((sl,tl))
+        if not lengths:raise ValueError('Scaled root translation requires a mapped nonzero leg chain')
+        source_leg=sum(x for x,_ in lengths)/len(lengths);target_leg=sum(y for _,y in lengths)/len(lengths);scale=target_leg/source_leg
+        if not math.isfinite(scale) or not 1e-6<=scale<=1e6:raise ValueError('Unsafe leg-length scale')
+        if not scene.bones[hips].get('position_channel_id'):raise ValueError('Pelvis has no position channel for root translation')
+        scene._log(scene.bones[hips]['transform_id'],'position')
+    first_source=_fk(_sample(times,frames,source_start),parents)[src_hips][0]
+    target_hip_initial=scene.sample_model_local(hips,start)[0]
+    edits={t:[] for t in by_target}
+    output_times=[start+(end-start)*i/(count-1) for i in range(count)]
+    for t in output_times:
+        src_local=_sample(times,frames,source_start+(t-start))
+        src_world=_fk(src_local,parents);cache={}
+        def desired(bone):
+            if bone in cache:return cache[bone]
+            lp,lq=scene.sample_local(bone,t)
+            if bone in reset_locals:
+                rp,rq=reset_locals[bone];lp=rp if rp is not None else lp;lq=rq if rq is not None else lq
+            if bone in mapped_bind_positions:lp=mapped_bind_positions[bone]
+            parent=scene.bones[bone].get('parent')
+            pp,pq=desired(parent) if parent in scene.bones else ((0.,0.,0.),(0.,0.,0.,1.))
+            if bone in by_target:
+                si=by_target[bone]
+                if preserve_clavicle_bind and scene.bones[bone]['name'] in ('clavicle_L','clavicle_R'):
+                    target_parent_bind=bind[parent][1] if parent in scene.bones else (0.,0.,0.,1.)
+                    source_parent=parents[si]
+                    source_parent_bind=source_rest[source_parent][1] if source_parent is not None else (0.,0.,0.,1.)
+                    basis=_mul(_mul(_inv(target_parent_bind),axis),source_parent_bind)
+                    source_delta=_mul(src_local[si][1],_inv(rest[si][1]))
+                    local_delta=_mul(_mul(basis,source_delta),_inv(basis))
+                    bind_local=_mul(_inv(target_parent_bind),bind[bone][1])
+                    world_q=_mul(pq,_mul(local_delta,bind_local))
+                elif bone in corrections:
+                    world_q=_mul(_mul(axis,src_world[si][1]),corrections[bone])
+                else:
+                    delta=_mul(_mul(_mul(axis,src_world[si][1]),_inv(source_rest[si][1])),invaxis)
+                    world_q=_mul(delta,bind[bone][1])
+                local_q=_mul(_inv(pq),world_q);out_pos=mapped_bind_positions.get(bone)
+                if bone==hips and scale is not None:
+                    displacement=_rotate(axis,_sub(src_world[si][0],first_source))
+                    wanted=_add(target_hip_initial,tuple(scale*x for x in displacement))
+                    out_pos=_rotate(_inv(pq),_sub(wanted,pp));lp=out_pos
+                edits[bone].append((t,out_pos,local_q));worldq=world_q
+            else:worldq=_mul(pq,_q(lq))
+            cache[bone]=(_add(pp,_rotate(pq,lp)),worldq);return cache[bone]
+        for bone in by_target:desired(bone)
+    edits.update(reset_edits)
+    changed,report=scene.write_channels(edits)
+    return changed,{'target':target_model,'motion_source':motion.get('source'),'source_fps':motion.get('fps'),
+        'source_coordinate_system':coord,'target_space':'Source2 model-local Z-up',
+        'facing_alignment':facing,'source_to_target_quaternion_xyzw':axis,
+        'start':start,'end':end,'source_start':source_start,'samples':count,'timeframe':timeframe,
+        'mapping':[{'source':names[s],'target':scene.bones[t]['name'],'target_id':t} for s,t in mapped.items()],
+        'unmapped_source':[n for i,n in enumerate(names) if i not in mapped],
+        'unmapped_target':[b['name'] for i,b in scene.bones.items() if i not in by_target],
+        'unsupported_skipped':unsupported,'reset_unmapped':reset_unmapped,
+        'reset_bones':[scene.bones[i]['name'] for i in reset_edits], 'reset_skipped':reset_skipped,
+        'mapped_positions_reset_to_bind':[scene.bones[i]['name'] for i in mapped_bind_positions],
+        'mapped_position_reset_skipped':mapped_position_skipped,
+        'direction_aligned':aligned,'rotation_delta_fallback':fallback,
+        'preserve_clavicle_bind':preserve_clavicle_bind,
+        'align_terminal_hands':align_terminal_hands,
+        'zero_length_alignment_skipped':zero_length,
+        'bind':provenance,'root_translation':root_translation,'source_leg_length':source_leg,
+        'target_leg_length':target_leg,'root_scale':scale,'write':report,
+        'limitations':'Direction alignment preserves target bone lengths but does not solve ground contact, IK, cloth, indirect constraints or engine procedural effects. Visual render required.'}

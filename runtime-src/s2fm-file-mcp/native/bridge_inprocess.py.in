@@ -1,0 +1,178 @@
+"""Executed by our Source 2 tool plugin on its Qt thread, never by desktop input."""
+import json
+import math
+import re
+import os
+from pathlib import Path
+import sys
+import time
+import traceback
+import uuid
+
+ROOT=Path(r'@PROJECT@')
+RPC=ROOT/'_mcp_rpc'
+app=None
+started=0
+timer=None
+OWNER=None
+# Each claimed request stays here through response publication and file cleanup.
+LEDGER={}
+
+def checked_owner(value):
+    if not isinstance(value,str): raise ValueError('Chat owner required')
+    owner=uuid.UUID(value)
+    if str(owner)!=value.lower(): raise ValueError('Invalid canonical owner UUID')
+    return str(owner)
+
+def _sharing_error(error):
+    return isinstance(error,PermissionError) or getattr(error,'winerror',None) in (5,32,33)
+
+def _retry_io(action,seconds=.15,missing_ok=False):
+    deadline=time.monotonic()+seconds
+    while True:
+        try:return action()
+        except FileNotFoundError:
+            if missing_ok:return None
+            raise
+        except OSError as error:
+            if not _sharing_error(error) or time.monotonic()>=deadline:raise
+            time.sleep(min(.025,max(0,deadline-time.monotonic())))
+
+def atomic(path,value):
+    tmp=path.with_name(path.name+'.'+uuid.uuid4().hex+'.tmp')
+    try:
+        payload=json.dumps(value,ensure_ascii=False,indent=2)
+        _retry_io(lambda:tmp.write_text(payload,encoding='utf-8'))
+        _retry_io(lambda:os.replace(str(tmp),str(path)))
+    finally:
+        try:_retry_io(lambda:tmp.unlink(),missing_ok=True)
+        except OSError:pass
+
+def start():
+    global app,started,timer,OWNER
+    OWNER=checked_owner(os.environ.get("CODEX_S2FM_MCP_WORKER"))
+    RPC.mkdir(exist_ok=True)
+    log=(RPC/'python.log').open('a',encoding='utf-8',buffering=1)
+    sys.stdout=log;sys.stderr=log
+    try:
+        from PySide2 import QtCore,QtWidgets
+        app=QtWidgets.QApplication.instance()
+        if app:
+            timer=QtCore.QTimer(app)
+            timer.setInterval(150)
+            timer.timeout.connect(tick)
+            timer.start()
+        started=time.time()
+        atomic(RPC/'bridge_status.json',{'state':'ready' if app else 'no_qapplication',
+            'pid':os.getpid(),'owner':OWNER,'desktop':'CodexS2FM_'+uuid.UUID(OWNER).hex,'qt':QtCore.qVersion(),'desktop_input':False,'started':started})
+    except Exception as error:
+        traceback.print_exc()
+        atomic(RPC/'bridge_status.json',{'state':'failed','pid':os.getpid(),'owner':OWNER,'desktop':'CodexS2FM_'+uuid.UUID(OWNER).hex,'error':str(error)})
+
+def objects():
+    from PySide2 import QtCore,QtWidgets
+    seen=set();result=[]
+    roots=[app]+list(QtWidgets.QApplication.allWidgets())
+    for root in roots:
+        if root is None:continue
+        for obj in [root]+root.findChildren(QtCore.QObject):
+            import shiboken2
+            pointer=int(shiboken2.getCppPointer(obj)[0])
+            if pointer not in seen:
+                seen.add(pointer);result.append(obj)
+    return result
+
+def dispatch(request):
+    if request.get('target_pid')!=os.getpid():raise ValueError('Request targets another worker process')
+    if checked_owner(request.get('owner')) != OWNER: raise PermissionError('Request belongs to another chat')
+    operation=request.get('operation')
+    if operation=='status':
+        return {'pid':os.getpid(),'qt_ready':app is not None,'sfm_loaded':bool(__import__('ctypes').windll.kernel32.GetModuleHandleW('sfm.dll')),'desktop_input':False}
+    if operation=='inspect':
+        contains=str(request.get('class_contains','SFM'))
+        output=[]
+        for obj in objects():
+            meta=obj.metaObject(); cls=meta.className()
+            if contains.lower() not in cls.lower():continue
+            methods=[]
+            for i in range(meta.methodOffset(),meta.methodCount()):
+                method=meta.method(i)
+                methods.append(bytes(method.methodSignature()).decode(errors='replace'))
+            output.append({'class':cls,'name':obj.objectName(),'methods':methods[:150]})
+            if len(output)>=100:break
+        return {'objects':output,'desktop_input':False}
+    import importlib
+    import bridge_operations
+    importlib.reload(bridge_operations)
+    return bridge_operations.dispatch(request, app, objects)
+
+def _advance_claim(key, item):
+    # Native operations may enter a nested Qt event loop. Its timer must not
+    # dispatch this same claim again while the outer call is still running.
+    # tick() continues below this return so other inspect/cancel requests work.
+    if item.get('dispatching', False):
+        return
+    if item['result'] is None:
+        try:
+            raw=_retry_io(lambda:item['claimed'].read_text(encoding='utf-8'))
+        except OSError as error:
+            if _sharing_error(error):return
+            item['result']={'ok':False,'error':str(error)}
+        else:
+            try:
+                request=json.loads(raw)
+                expiry=request.get('expires_at')
+                if not isinstance(expiry,(int,float)) or isinstance(expiry,bool) or not math.isfinite(expiry):
+                    raise ValueError('Request must contain a finite expiration timestamp')
+                if time.time()>=expiry:raise TimeoutError('Request expired before dispatch')
+                item['dispatching']=True
+                try:
+                    result=dispatch(request)
+                finally:
+                    item['dispatching']=False
+                item['result']={'ok':True,'result':result}
+            except Exception as error:
+                traceback.print_exc()
+                item['result']={'ok':False,'error':str(error)}
+    if not item['published']:
+        try:
+            item['output'].parent.mkdir(exist_ok=True)
+            atomic(item['output'],item['result'])
+        except OSError as error:
+            if _sharing_error(error):return
+            raise
+        item['published']=True
+    try:
+        _retry_io(lambda:item['claimed'].unlink(),missing_ok=True)
+    except OSError as error:
+        if _sharing_error(error):return
+        raise
+    LEDGER.pop(key,None)
+
+def tick():
+    if app is None:return
+    inbox=RPC/'inbox'
+    if not inbox.is_dir():return
+    try:
+        # Never redispatch a request while publication or cleanup is locked.
+        if LEDGER:
+            key=next(iter(LEDGER))
+            _advance_claim(key,LEDGER[key])
+        if len(LEDGER)>=128:return
+        path=next((p for p in inbox.glob('*.json') if re.fullmatch(r'[0-9a-f]{32}\.json',p.name)),None)
+        if path is None:return
+        if path.stem in LEDGER:return  # A duplicate file must not replace an in-flight result.
+        processing=RPC/'processing';processing.mkdir(exist_ok=True)
+        claimed=processing/(str(os.getpid())+'_'+path.name)
+        if claimed.exists():return  # Never overwrite an unexamined earlier claim.
+        try:_retry_io(lambda:os.rename(str(path),str(claimed)))
+        except FileNotFoundError:return
+        except OSError as error:
+            if _sharing_error(error):return
+            raise
+        key=path.stem
+        LEDGER[key]={'claimed':claimed,'output':RPC/'outbox'/path.name,'result':None,'published':False,'dispatching':False}
+        _advance_claim(key,LEDGER[key])
+    except Exception:
+        # Leave the in-memory result in the ledger so the next tick can retry.
+        traceback.print_exc()

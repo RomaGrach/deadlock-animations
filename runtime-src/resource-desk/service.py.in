@@ -1,0 +1,298 @@
+"""Demand-started local broker. No login task, watchdog, model imports or remote API."""
+from contextlib import contextmanager, closing
+import argparse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import secrets
+import threading
+import time
+from urllib.parse import urlsplit, parse_qs
+
+from core import Desk, ROOT, ACTIVE, TERMINAL
+import telemetry
+from windows_process import OwnedProcess, identity
+
+
+@contextmanager
+def singleton(directory):
+    import msvcrt
+    path = directory / 'service.lock'
+    with path.open('a+b') as file:
+        file.seek(0)
+        if not file.read(1):
+            file.write(b'0'); file.flush()
+        file.seek(0)
+        try:
+            msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            raise RuntimeError('Диспетчер для этой общей базы уже работает') from None
+        try:
+            yield
+        finally:
+            file.seek(0); msvcrt.locking(file.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+class Broker:
+    def __init__(self, desk):
+        self.desk = desk; self.wake = threading.Event(); self.condition = threading.Condition()
+        self.stopping = threading.Event(); self.workers = {}; self.worker_lock = threading.Lock()
+        self.last_busy = time.monotonic(); self.httpd = None
+        self.last_revision = -1
+        self.activity_lock=threading.RLock()
+        token_path = desk.directory / 'control-token.txt'
+        if not token_path.exists():
+            token_path.write_text(secrets.token_urlsafe(32), encoding='ascii')
+        self.token = token_path.read_text('ascii').strip()
+
+    def notify(self):
+        self.wake.set()
+        with self.condition:
+            self.condition.notify_all()
+
+    def wait(self, job_id=None, after=None, seconds=50, until='terminal'):
+        deadline = time.monotonic() + min(3600, max(0, seconds))
+        with self.condition:
+            while True:
+                if job_id:
+                    job = self.desk.get(job_id)
+                    if job['state'] in TERMINAL or job['state'] == 'stale' or (
+                        until == 'granted' and job['state'] in ACTIVE):
+                        return {'job': job, 'timed_out': False}
+                else:
+                    state = self.desk.snapshot()
+                    if state['revision'] > (after or 0):
+                        return state
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or self.stopping.is_set():
+                    return {'job': job, 'timed_out': True} if job_id else self.desk.snapshot()
+                self.condition.wait(remaining)
+
+    def execute(self, job_id, spec):
+        owned = None; stopped = False; error = None; logged = 0
+        log_path = self.desk.directory / 'logs' / (job_id + '.log')
+        log_path.parent.mkdir(exist_ok=True)
+        try:
+            # A cancellation can race dispatch, but may never race past the protected launch gate.
+            if self.desk.get(job_id)['cancel_requested']:
+                self.desk.finish(job_id, 'cancelled', {'message': 'Отменено до запуска'}); return
+            owned = OwnedProcess(spec['command'], spec['cwd'],
+                {**os.environ, 'RESOURCE_DESK_JOB': job_id, 'RESOURCE_DESK_OWNER': spec['owner']},
+                spec['commit_mib'], spec['cpu_percent'])
+            self.desk.set_process(job_id, owned.process.pid, identity(owned.process.pid)); self.notify()
+            with log_path.open('wb') as log:
+                def drain():
+                    nonlocal logged
+                    while True:
+                        chunk = owned.process.stdout.read(8192)
+                        if not chunk:
+                            break
+                        remaining = self.desk.config['max_log_bytes'] - logged
+                        if remaining > 0:
+                            log.write(chunk[:remaining]); log.flush(); logged += min(len(chunk), remaining)
+                reader = threading.Thread(target=drain, daemon=True); reader.start()
+                while owned.active_count():
+                    job = self.desk.get(job_id)
+                    if job['cancel_requested'] or self.stopping.is_set():
+                        stopped = True; owned.terminate(); break
+                    time.sleep(.2)
+                owned.process.wait(timeout=10)
+                # This is the whole Job tree, not just the original Python/Blender process.
+                for _ in range(100):
+                    if not owned.active_count():
+                        break
+                    time.sleep(.05)
+                if owned.active_count():
+                    raise RuntimeError('Собственное дерево процессов ещё не завершено')
+                reader.join(timeout=5)
+                if reader.is_alive():
+                    raise RuntimeError('Не завершён вывод собственного процесса')
+            code = owned.process.returncode
+            self.desk.finish(job_id, 'cancelled' if stopped else ('succeeded' if code == 0 else 'failed'),
+                {'exit_code': code, 'log_path': str(log_path), 'log_bytes': logged,
+                 'message': 'Завершено' if code == 0 and not stopped else ('Отменено' if stopped else 'Команда вернула ошибку')})
+        except BaseException as exc:
+            error = str(exc)
+            cleaned = owned is None
+            if owned:
+                try:
+                    owned.terminate(); owned.process.wait(timeout=10)
+                    for _ in range(100):
+                        if not owned.active_count():
+                            cleaned = True; break
+                        time.sleep(.05)
+                except Exception:
+                    pass
+            if cleaned:
+                self.desk.finish(job_id, 'failed', {'message': error, 'log_path': str(log_path)})
+            else:
+                self.desk.uncertain(job_id,'Не подтверждена очистка своего дерева процессов: '+error)
+        finally:
+            if owned:
+                owned.close()
+                if owned.process.stdout:
+                    owned.process.stdout.close()
+            with self.worker_lock:
+                self.workers.pop(job_id, None)
+            self.notify()
+
+    def schedule(self):
+        self.desk.recover()
+        with self.desk.transaction() as db:
+            db.execute('INSERT OR REPLACE INTO meta VALUES(?,?)', ('telemetry',json.dumps(telemetry.snapshot())))
+        try:
+            while not self.stopping.is_set():
+                state = self.desk.snapshot(limit=1000)
+                busy = any(j['state'] == 'queued' or j['state'] in ACTIVE for j in state['jobs'])
+                if busy:
+                    self.last_busy = time.monotonic()
+                    current = telemetry.snapshot()
+                    # Memory pressure protection only touches processes owned by this broker.
+                    pressure = (current.get('ram_free_mib') is None or current.get('commit_free_mib') is None or
+                        current['ram_free_mib'] < self.desk.config['ram_reserve_mib'] or
+                        current['commit_free_mib'] < self.desk.config['commit_reserve_mib'])
+                    if pressure:
+                        for job in state['jobs']:
+                            if job['state'] == 'running' and not job['cancel_requested']:
+                                with self.desk.transaction() as db:
+                                    db.execute('UPDATE jobs SET cancel_requested=1 WHERE id=?', (job['id'],))
+                                    self.desk.event(db, job['id'], 'pressure', 'Остановка своего задания из-за давления RAM/commit')
+                    grants = self.desk.tick(current)
+                    for grant in grants:
+                        if grant['spec']['kind'] == 'command':
+                            thread = threading.Thread(target=self.execute, args=(grant['id'], grant['spec']), daemon=True)
+                            with self.worker_lock:
+                                self.workers[grant['id']] = thread
+                            thread.start()
+                    revision = self.desk.snapshot()['revision']
+                    if revision != self.last_revision:
+                        self.last_revision = revision
+                        with self.condition:
+                            self.condition.notify_all()
+                elif time.monotonic() - self.last_busy >= self.desk.config['idle_exit_seconds']:
+                    with self.activity_lock:
+                        if time.monotonic()-self.last_busy >= self.desk.config['idle_exit_seconds']:
+                            self.stopping.set()
+                    if self.stopping.is_set():
+                        if self.httpd:self.httpd.shutdown()
+                        break
+                self.wake.wait(self.desk.config['telemetry_interval_seconds']); self.wake.clear()
+        finally:
+            self.notify()
+
+    def request(self, path, data):
+        if path=='/api/wait':return self.wait(**data)
+        with self.activity_lock:
+            if self.stopping.is_set():raise ValueError('Диспетчер завершает простой; повторите запрос через секунду')
+            return self.mutate(path,data)
+
+    def mutate(self, path, data):
+        if path == '/api/submit':
+            result = self.desk.submit(data)
+        elif path == '/api/action':
+            data = dict(data)
+            job_id = data.pop('job_id'); token = data.pop('token'); action = data.pop('action')
+            result = self.desk.action(job_id, token, action, **data)
+        elif path == '/api/ui-action':
+            job_id = data['job_id']
+            with closing(self.desk.connect()) as db:
+                row = db.execute('SELECT token FROM jobs WHERE id=?', (job_id,)).fetchone()
+                if not row:
+                    raise ValueError('Заявка не найдена')
+                token = row['token']
+            if data['action'] == 'reconcile':
+                job = self.desk.get(job_id)
+                self.desk.reconcile(job_id, identity(job['pid']) if job['pid'] else None)
+                result = self.desk.get(job_id)
+            elif data['action'] in ('cancel', 'priority', 'release'):
+                result = self.desk.action(job_id, token, data['action'],
+                    **{k: data[k] for k in ('priority', 'resources_released') if k in data})
+            else:
+                raise ValueError('Действие панели не разрешено')
+        else:
+            raise ValueError('Маршрут не найден')
+        self.last_busy = time.monotonic(); self.notify()
+        return result
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = 'PersonalResourceDesk/1'
+
+    def log_message(self, *args):
+        pass
+
+    def send(self, payload, code=200, mime='application/json; charset=utf-8'):
+        body = payload if isinstance(payload, bytes) else json.dumps(payload, ensure_ascii=False).encode('utf-8')
+        self.send_response(code)
+        self.send_header('Content-Type', mime); self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-store'); self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('Content-Security-Policy', "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+
+    def valid_host(self):
+        return self.headers.get('Host') == f'127.0.0.1:{self.server.server_port}'
+
+    def do_GET(self):
+        if not self.valid_host():
+            return self.send({'error': 'Host не разрешён'}, 403)
+        route = urlsplit(self.path)
+        if route.path == '/':
+            from panel import render
+            state=self.server.broker.desk.snapshot();state['broker_running']=True
+            return self.send(render(state, self.server.broker.token).encode('utf-8'), mime='text/html; charset=utf-8')
+        if route.path == '/api/status':
+            return self.send(self.server.broker.desk.snapshot())
+        if route.path == '/api/events':
+            try:
+                after = int(parse_qs(route.query).get('after', ['0'])[0])
+                return self.send({'events': self.server.broker.desk.events(after)})
+            except ValueError as error:
+                return self.send({'error': str(error)}, 400)
+        return self.send({'error': 'Не найдено'}, 404)
+
+    def do_POST(self):
+        origin = self.headers.get('Origin')
+        if (not self.valid_host() or (origin and origin != f'http://127.0.0.1:{self.server.server_port}') or
+                not secrets.compare_digest(self.headers.get('X-Resource-Token', ''), self.server.broker.token)):
+            return self.send({'error': 'Нет локального токена или неверный Origin'}, 403)
+        try:
+            length = int(self.headers.get('Content-Length', '0'))
+            if not 0 < length <= 262144:
+                raise ValueError('Недопустимый размер запроса')
+            data = json.loads(self.rfile.read(length))
+            result = self.server.broker.request(urlsplit(self.path).path, data)
+            self.send(result)
+        except (ValueError, TypeError, KeyError) as error:
+            self.send({'error': str(error)}, 400)
+        except Exception as error:
+            self.send({'error': str(error)}, 500)
+
+
+def main():
+    parser = argparse.ArgumentParser(); parser.add_argument('--state-dir', type=Path); parser.add_argument('--port', type=int)
+    args = parser.parse_args(); desk = Desk(args.state_dir)
+    with singleton(desk.directory):
+        server = ThreadingHTTPServer(('127.0.0.1', args.port or desk.config['port']), Handler)
+        server.daemon_threads = True
+        broker = Broker(desk); server.broker = broker; broker.httpd = server
+        thread = threading.Thread(target=broker.schedule, daemon=True); thread.start()
+        try:
+            server.serve_forever(poll_interval=.3)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            broker.stopping.set(); broker.notify(); thread.join(timeout=6)
+            with broker.worker_lock:
+                workers = list(broker.workers.values())
+            for worker in workers:
+                worker.join(timeout=15)
+            server.server_close()
+
+
+if __name__ == '__main__':
+    main()

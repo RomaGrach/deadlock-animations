@@ -1,0 +1,20 @@
+{
+  "name": "deadlock-animations-marketplace",
+  "interface": {
+    "displayName": "Deadlock Animations"
+  },
+  "plugins": [
+    {
+      "name": "deadlock-animations",
+      "source": {
+        "source": "local",
+        "path": "./"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Creativity"
+    }
+  ]
+}

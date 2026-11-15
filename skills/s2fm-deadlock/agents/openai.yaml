@@ -1,0 +1,4 @@
+interface:
+  display_name: "Deadlock S2FM"
+  short_description: "Stage scenes and validate background renders"
+  default_prompt: "Use $s2fm-deadlock with my machine configuration to create and verify a Deadlock video."

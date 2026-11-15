@@ -1,0 +1,277 @@
+"""Scene/asset tools registered against the shared bounded DMX read/write layer."""
+from pathlib import Path
+import re
+from functools import wraps
+from mcp.server.mcpserver.exceptions import ToolError
+
+def register(mcp,read_scene,write_copy):
+    import asset_catalog
+    import scene_authoring as edit
+
+    def safe_tool():
+        def decorate(fn):
+            @wraps(fn)
+            def wrapped(*args, **kwargs):
+                try:
+                    return fn(*args, **kwargs)
+                except ValueError as exc:
+                    raise ToolError(str(exc)) from exc
+            return mcp.tool()(wrapped)
+        return decorate
+
+    def hero_record(hero):
+        rows=asset_catalog.hero_definitions()['heroes']
+        matches=[r for r in rows if r['id'].casefold()==hero.casefold() or r['id'].removeprefix('hero_').casefold()==hero.casefold()]
+        if len(matches)!=1:raise ValueError('Unknown or ambiguous hero ID; use list_deadlock_heroes')
+        return matches[0]
+
+    @safe_tool()
+    def list_deadlock_heroes(query: str='',include_unavailable: bool=True) -> dict:
+        """Read actual installed heroes.vdata definitions, model resource paths, archive candidates and availability. Packaged test/disabled definitions are included with their actual flags; no matchmaking claims."""
+        result=asset_catalog.hero_definitions()
+        result['heroes']=[r for r in result['heroes'] if query.casefold() in r['id'].casefold() and (include_unavailable or r['model_installed'])]
+        return result
+
+    @safe_tool()
+    def find_deadlock_models(query: str='',limit: int=50) -> dict:
+        """Search actual model entries in installed main/addon VPK manifests; candidates retain archive provenance. No engine start."""
+        return asset_catalog.search_models(query,limit=max(1,min(limit,200)))
+
+    @safe_tool()
+    def inspect_hero_skeleton(hero: str) -> dict:
+        """Decode the selected hero model's real bone names and animation availability using the installed VRF decoder. Does not import or render the hero."""
+        record=hero_record(hero)
+        if not record['model_installed']:raise ValueError('This hero definition has no model in the installed VPK archives')
+        info=asset_catalog.inspect_model(record['model'])
+        return {'hero':record,'bones':info['bones'],'bone_count':len(info['bones'] or []),'availability':info['availability'],'provenance':info['provenance'],'decoder':info['decoder']}
+
+    @safe_tool()
+    def list_hero_animations(hero: str,query: str='',limit: int=100) -> dict:
+        """Read real embedded model sequences and animation clips, including fps/frame counts. A sequence graph is not necessarily a directly decodable clip; native import verifies actual playback."""
+        record=hero_record(hero)
+        if not record['model_installed']:raise ValueError('Hero model is not installed')
+        info=asset_catalog.inspect_model(record['model'])
+        sequences=[s for s in info['sequences'] or [] if query.casefold() in s.casefold()]
+        clips=[s for s in info['clips'] or [] if query.casefold() in s['name'].casefold()]
+        count=max(1,min(limit,500))
+        return {'hero':record['id'],'model':record['model'],'sequences':sequences[:count],'clips':clips[:count],'sequence_matches':len(sequences),'clip_matches':len(clips),'dependencies':info['declared_animation_dependencies'],'availability':info['availability'],'provenance':info['provenance']}
+
+    @safe_tool()
+    def create_scene_from_template(template_scene: str,output_name: str) -> dict:
+        """Create an independent scene copy with every graph ID remapped and existing template content preserved. New file only."""
+        _,text=read_scene(template_scene)
+        changed,details=edit.clone_template(text)
+        return dict(write_copy(changed,output_name),edit=details)
+
+    @safe_tool()
+    def translate_scene_object(scene: str,name: str,delta: list[float],output_name: str) -> dict:
+        """Translate a model and its actual root-animation keys, control and transform together; preserve key timing and bone motion. New file only."""
+        _,text=read_scene(scene)
+        changed,details=edit.translate_object(text,name,delta)
+        return dict(write_copy(changed,output_name),edit=details)
+
+    @safe_tool()
+    def set_scene_object(scene: str,name: str,output_name: str,position: list[float]|None=None,quaternion: list[float]|None=None,visible: bool|None=None) -> dict:
+        """Set an existing model's unanimated root fields or visibility. Animated transform fields require translate_scene_object or keyframe editing. New file only."""
+        _,text=read_scene(scene)
+        changed,details=edit.set_object(text,name,position=position,quaternion=quaternion,visible=visible)
+        return dict(write_copy(changed,output_name),edit=details)
+
+    @safe_tool()
+    def set_scene_camera(scene: str,name: str,output_name: str,position: list[float]|None=None,quaternion: list[float]|None=None,fov: float|None=None) -> dict:
+        """Set the existing camera's unanimated transform/FOV in a new scene copy. Camera name or UUID is accepted; use channel editing for animated fields."""
+        _,text=read_scene(scene)
+        changed,details=edit.set_camera(text,name,position=position,quaternion=quaternion,fov=fov)
+        return dict(write_copy(changed,output_name),edit=details)
+
+    @safe_tool()
+    def set_shot_timing(scene: str,shot: str,output_name: str,start: float|None=None,duration: float|None=None,offset: float|None=None) -> dict:
+        """Edit a named film clip's actual time frame in a new copy. Nested clip/channel times are preserved; inspect preroll and parent duration before rendering."""
+        _,text=read_scene(scene)
+        changed,details=edit.set_shot_timing(text,shot,start=start,duration=duration,offset=offset)
+        return dict(write_copy(changed,output_name),edit=details)
+
+    @safe_tool()
+    def duplicate_scene_shot(scene: str,shot: str,new_name: str,output_name: str,start: float|None=None) -> dict:
+        """Clone a shot and its referenced graph with new IDs, attaching the new shot in its parent track. Validate parent sequence duration when adding a later shot."""
+        _,text=read_scene(scene)
+        changed,details=edit.duplicate_shot(text,shot,new_name,start=start)
+        return dict(write_copy(changed,output_name),edit=details)
+
+    @safe_tool()
+    def duplicate_scene_object(scene: str,shot: str,name: str,new_name: str,output_name: str,delta: list[float]|None=None) -> dict:
+        """Clone and attach a model's complete animation set, skeleton, channels and graph with remapped IDs; optionally offset its real root motion. New file only."""
+        _,text=read_scene(scene)
+        changed,details=edit.duplicate_object(text,shot,name,new_name,delta=delta)
+        return dict(write_copy(changed,output_name),edit=details)
+
+    @safe_tool()
+    def delete_scene_object(scene: str,shot: str,name: str,output_name: str) -> dict:
+        """Remove a model/animation set from the selected shot, detach channels and collect only unshared nodes. Existing source scene preserved."""
+        _,text=read_scene(scene)
+        changed,details=edit.delete_object(text,shot,name)
+        return dict(write_copy(changed,output_name),edit=details)
+
+    @safe_tool()
+    def copy_scene_animation(scene: str,source_scene: str,channel_names: list[str],output_name: str) -> dict:
+        """Copy real animation logs from another saved scene's exact channel names while preserving destination bindings. Does not retarget different skeletons or reinterpret times."""
+        _,text=read_scene(scene);_,source=read_scene(source_scene)
+        changed,details=edit.copy_animation(text,source,channel_names)
+        return dict(write_copy(changed,output_name),edit=details)
+
+    @safe_tool()
+    def inspect_scene_graph(scene: str,kind: str='',name: str='',limit: int=100) -> dict:
+        """Inspect saved DMX graph element IDs/types/names and unresolved references. For specific fields use inspect_scene_element."""
+        _,text=read_scene(scene)
+        graph=edit.graph_index(text)
+        rows=[]
+        for identifier,node in graph.items():
+            node_kind=node.get('kind',node.get('type',''))
+            node_name=node.get('name','')
+            if kind.casefold() not in node_kind.casefold() or name.casefold() not in str(node_name).casefold():continue
+            rows.append({'id':identifier,'kind':node_kind,'name':node_name})
+        return {'matches':len(rows),'elements':rows[:max(1,min(limit,500))]}
+
+    @safe_tool()
+    def inspect_scene_element(scene: str,identifier: str,include_serialized: bool=False,max_chars: int=10000) -> dict:
+        """Inspect direct typed metadata by UUID. Serialized block is opt-in and capped at 10000 chars; nested elements may be huge."""
+        _,text=read_scene(scene);graph=edit.graph_index(text);node=graph.get(identifier)
+        if not node: raise ValueError('Unknown element UUID')
+        children=sorted((n['start'],n['end']) for n in graph.values() if n['id']!=identifier and node['start']<n['start'] and n['end']<node['end'])
+        direct=[];cursor=node['start'];outer_end=-1
+        for start,end in children:
+            if start<outer_end: continue
+            direct.append(text[cursor:start]);cursor=end;outer_end=end
+        direct.append(text[cursor:node['end']]);direct_text=''.join(direct)
+        kind_pattern=r'(?:string|bool|int|uint64|float|time|vector2|vector3|vector4|quaternion|color|element|[A-Za-z0-9_]+_array|Dm[A-Za-z0-9_]+)'
+        pattern=re.compile(r'"([^"\n]+)"\s+"('+kind_pattern+r')"(?:\s+"([^"\n]*)")?')
+        attributes=[]
+        for match in pattern.finditer(direct_text):
+            key,kind,value=match.groups()
+            if key=='id':continue
+            row={'name':key,'type':kind}
+            if value is not None:
+                row['value']=value[:300]
+                if len(value)>300:row['value_truncated']=True
+            attributes.append(row)
+        result={'id':identifier,'kind':node['type'],'name':node['name'],'direct_attributes':attributes,'serialized_length':node['end']-node['start']}
+        if include_serialized:
+            maximum=max(1,min(max_chars,10000));result['serialized']=text[node['start']:min(node['end'],node['start']+maximum)];result['serialized_truncated']=node['end']-node['start']>maximum
+        return result
+
+    @safe_tool()
+    def set_scene_element_attribute(scene: str,identifier: str,attribute: str,value: object,output_name: str) -> dict:
+        """Set a real existing direct typed DMX attribute, validating references/type instead of inventing schema. Use transform/keyframe wrappers for driven properties. New file only."""
+        _,text=read_scene(scene)
+        changed,details=edit.set_element_attr(text,identifier,attribute,value)
+        return dict(write_copy(changed,output_name),edit=details)
+
+    def save_edit(scene, output_name, function, *args, **kwargs):
+        _,text=read_scene(scene)
+        changed,details=function(text,*args,**kwargs)
+        return dict(write_copy(changed,output_name),edit=details)
+
+    @safe_tool()
+    def create_empty_scene(template_scene: str,shot: str,output_name: str) -> dict:
+        """Make independent scene from a real one-shot template, removing models but preserving its shot, map and camera. New file only."""
+        return save_edit(template_scene,output_name,edit.create_empty_scene,shot)
+
+    @safe_tool()
+    def inspect_shot_camera(scene: str,shot: str) -> dict:
+        """Read the direct shot camera ID/name, including Valve's inline-camera representation; shot accepts name or UUID."""
+        _,text=read_scene(scene);return edit.inspect_shot_camera(text,shot)
+
+    @safe_tool()
+    def assign_shot_camera(scene: str,shot: str,camera: str,output_name: str) -> dict:
+        """Assign an existing camera belonging to the selected shot, in a new copy. shot and camera accept name or exact UUID; use UUID when names repeat."""
+        return save_edit(scene,output_name,edit.assign_shot_camera,shot,camera)
+
+    @safe_tool()
+    def set_camera_keyframes(scene: str,camera: str,field: str,raw_times: list[float],values: list,output_name: str,shot: str|None=None) -> dict:
+        """Set existing camera position, XYZW orientation or fieldOfView keys. camera accepts name or exact UUID (use UUID when names repeat); optional shot enforces membership. FOV values are degrees; scaling is read from its actual operator. Times are raw DMX coordinates including preroll."""
+        return save_edit(scene,output_name,edit.set_camera_keyframes,camera,field,raw_times,values,shot=shot)
+
+    @safe_tool()
+    def transform_animated_scene_object(scene: str,name: str,kind: str,output_name: str,translation: list[float]|None=None,rotation: list[float]|None=None,object_id: str|None=None) -> dict:
+        """Move or rotate all existing root keys plus control and transform, preserving timing and curves. Translation and XYZW rotation use parent coordinates. Kinds: DmeGameModel, DmeCamera, DmeGamePointLight, DmeGameParticleSystem, DmeDag; use object_id for ambiguous names."""
+        return save_edit(scene,output_name,edit.transform_animated_object,name,kind,translation=translation,rotation=rotation,object_id=object_id)
+
+    @safe_tool()
+    def set_scene_light(scene: str,name: str,output_name: str,intensity: float|list[float]|None=None,light_range: float|list[float]|None=None,attenuation: float|list[float]|None=None,color: list[float]|list[list[float]]|None=None,raw_times: list[float]|None=None) -> dict:
+        """Set a native point light's intensity, range, attenuation or RGB (0..255). Scalars preserve existing timing; arrays require matching raw_times. Uses actual mode=3 operator inputs and preserves curve types."""
+        return save_edit(scene,output_name,edit.set_light,name,intensity=intensity,range=light_range,attenuation=attenuation,color=color,raw_times=raw_times)
+
+    @safe_tool()
+    def set_particle(scene: str,name: str,output_name: str,emitting: bool|None=None,simulating: bool|None=None,visible: bool|None=None) -> dict:
+        """Set requested switches at ALL existing keys, replacing their existing on/off envelope but preserving times and curves. For timed transitions use set_particle_keyframes."""
+        return save_edit(scene,output_name,edit.set_particle,name,emitting=emitting,simulating=simulating,visible=visible)
+
+    @safe_tool()
+    def set_particle_keyframes(scene: str,name: str,field: str,raw_times: list[float],values: list[bool],output_name: str) -> dict:
+        """Set a particle emitting/simulating/visible BoolLog envelope using raw DMX times, including preroll. Existing nonempty curve types require the same key count."""
+        return save_edit(scene,output_name,edit.set_particle_keyframes,name,field,raw_times,values)
+
+    @safe_tool()
+    def set_particle_control_point_keyframes(scene: str,name: str,index: int,field: str,raw_times: list[float],values: list[list[float]],output_name: str) -> dict:
+        """Animate an existing control point position or XYZW orientation in particle-local coordinates using its existing channel; raw times include preroll."""
+        return save_edit(scene,output_name,edit.set_particle_control_point_keyframes,name,index,field,raw_times,values)
+
+    @safe_tool()
+    def transform_particle_control_point(scene: str,name: str,output_name: str,index: int=0,translation: list[float]|None=None,rotation: list[float]|None=None) -> dict:
+        """Translate/rotate all existing CP keys, defaults and controls in particle-local coordinates, preserving times and curves."""
+        return save_edit(scene,output_name,edit.transform_particle_control_point,name,index=index,translation=translation,rotation=rotation)
+
+    @safe_tool()
+    def place_particle_wrapper(scene: str,name: str,output_name: str,position: list[float]|None=None,quaternion: list[float]|None=None) -> dict:
+        """Place existing particle wrapper in parent coordinates; root and control-point offsets still apply. Does not attach to a bone."""
+        return save_edit(scene,output_name,edit.set_particle_wrapper_transform,name,position=position,quaternion=quaternion)
+
+    @safe_tool()
+    def add_scene_element_references(scene: str,identifier: str,attribute: str,target_ids: list[str],output_name: str) -> dict:
+        """Add existing IDs to a direct element array. References are checked for existence, not class compatibility or S2FM semantics."""
+        return save_edit(scene,output_name,edit.add_element_refs,identifier,attribute,target_ids)
+
+    @safe_tool()
+    def remove_scene_element_references(scene: str,identifier: str,attribute: str,target_ids: list[str],output_name: str) -> dict:
+        """Remove exact direct array references without deleting elements; this may detach objects. Uses a new scene copy."""
+        return save_edit(scene,output_name,edit.remove_element_refs,identifier,attribute,target_ids)
+
+    @safe_tool()
+    def list_model_channels(scene: str,object_name: str,contains: str='',limit: int=100) -> dict:
+        """List one model's owned animation channels with UUID, target ID and attribute. Names may repeat; use UUID in get_channel/set_channel_keyframes."""
+        _,text=read_scene(scene);_,_,model=edit.one(text,'DmeGameModel',object_name);mid=edit.attr(model,'id')
+        animsets=[b for _,_,b in edit.blocks(text,'DmeAnimationSet') if edit.attr(b,'gameModel')==mid]
+        if len(animsets)!=1:raise ValueError('Expected exactly one animation set for this model')
+        aid=edit.attr(animsets[0],'id');_,_,mapping=edit._clone_closure(text,aid)
+        graph=edit.graph_index(text);rows=[]
+        for identifier in mapping:
+            node=graph.get(identifier)
+            if not node or node['type']!='DmeChannel':continue
+            block=text[node['start']:node['end']];name=edit.attr(block,'name') or ''
+            if contains.casefold() not in name.casefold():continue
+            values=re.search(r'"values"\s+"(float|int|bool|color|vector2|vector3|vector4|quaternion)_array"\s*\[(.*?)\]',block,re.S)
+            times=re.search(r'"times"\s+"time_array"\s*\[(.*?)\]',block,re.S)
+            timestamps=[float(t) for t in re.findall(r'"([^"\n]+)"',times[1])] if times else []
+            rows.append({'id':identifier,'name':name,'target':edit.attr(block,'toElement'),'attribute':edit.attr(block,'toAttribute'),'type':values[1] if values else None,'keys':len(timestamps),'raw_time_range':[timestamps[0],timestamps[-1]] if timestamps else []})
+        rows.sort(key=lambda row:(row['name'],row['id']))
+        return {'object':object_name,'model_id':mid,'animation_set_id':aid,'total_matches':len(rows),'channels':rows[:max(1,min(limit,500))]}
+
+    @safe_tool()
+    def inspect_scene_dag_hierarchy(scene: str,kind: str,name: str,object_id: str|None=None) -> dict:
+        """Inspect object-to-root direct DAG parent links, cached local transforms and driving channel IDs. Does not evaluate a world transform or animation."""
+        _,text=read_scene(scene);return edit.inspect_dag_hierarchy(text,kind,name,object_id=object_id)
+
+    @safe_tool()
+    def place_scene_object_wrapper(scene: str,kind: str,name: str,output_name: str,position: list[float]|None=None,quaternion: list[float]|None=None,object_id: str|None=None) -> dict:
+        """Set a separate uniquely named single-child object wrapper in parent coordinates. Refuses scene root/shared groups and animated wrappers; does not evaluate world position."""
+        return save_edit(scene,output_name,edit.set_object_wrapper_transform,kind,name,position=position,quaternion=quaternion,object_id=object_id)
+
+    @safe_tool()
+    def list_shot_cameras(scene: str,shot: str) -> dict:
+        """List named cameras and UUIDs inline or referenced in this shot graph; use UUID to disambiguate cameras with repeated names."""
+        _,text=read_scene(scene);return edit.list_shot_cameras(text,shot)
+
+    @safe_tool()
+    def freeze_model_root_motion(scene: str,model: str,output_name: str,axes: str='xy',anchor: list[float]|None=None,object_id: str|None=None) -> dict:
+        """Freeze selected xyz axes of one model's root position keys, preserving other axes, bone motion, raw times and curves. Default anchor is saved cached root transform position; pass explicit anchor [x,y,z] or object_id to disambiguate duplicate models. New copy only."""
+        return save_edit(scene,output_name,edit.freeze_model_root_motion,model,axes=axes,anchor=anchor,object_id=object_id)

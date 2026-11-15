@@ -1,0 +1,10 @@
+import ctypes, json, socket, sys
+from pathlib import Path
+result={'admin':bool(ctypes.windll.shell32.IsUserAnAdmin())}
+for host, port in [('1.1.1.1',443),('8.8.8.8',443)]:
+    try:
+        with socket.create_connection((host,port),timeout=4):
+            result[host]={'connected':True}
+    except OSError as error:
+        result[host]={'connected':False,'error':str(error),'winerror':getattr(error,'winerror',None)}
+Path(sys.argv[1]).write_text(json.dumps(result),encoding='utf-8')

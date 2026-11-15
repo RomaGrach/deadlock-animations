@@ -1,0 +1,160 @@
+"""One shared local endpoint. Waiting/heartbeats happen here, not in an LLM loop."""
+from contextlib import contextmanager
+import json
+import hashlib
+import os
+from pathlib import Path
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+
+from core import ROOT, Desk, load_config, TERMINAL
+
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+class Client:
+    def __init__(self, directory=None, port=None):
+        self.directory = Path(directory or ROOT / 'state')
+        self.port = port or load_config()['port']
+        self.base = f'http://127.0.0.1:{self.port}'
+
+    def http(self, path, data=None, timeout=8):
+        headers = {}
+        if data is not None:
+            headers = {'Content-Type': 'application/json',
+                       'X-Resource-Token': (self.directory / 'control-token.txt').read_text('ascii').strip()}
+        request = urllib.request.Request(self.base + path, headers=headers,
+            data=json.dumps(data, ensure_ascii=False).encode('utf-8') if data is not None else None)
+        try:
+            with OPENER.open(request, timeout=timeout) as response:
+                result = json.loads(response.read())
+        except urllib.error.HTTPError as error:
+            try:
+                message = json.loads(error.read()).get('error', str(error))
+            except ValueError:
+                message = str(error)
+            raise ValueError(message) from None
+        if path == '/api/status' and result.get('app') != 'personal-resource-desk-v1':
+            raise ValueError('Порт занят другим приложением; оно оставлено без изменений')
+        if path == '/api/status' and result.get('instance_id') != hashlib.sha256(str(self.directory.resolve()).casefold().encode()).hexdigest()[:16]:
+            raise ValueError('На этом порту диспетчер другой базы. Не создавайте раздельные очереди для одной GPU.')
+        return result
+
+    def online(self):
+        try:
+            self.http('/api/status'); return True
+        except urllib.error.URLError as error:
+            if getattr(error.reason, 'winerror', None) == 10061 or getattr(error.reason, 'errno', None) in (111, 10061):
+                return False
+            raise
+
+    def ensure(self):
+        if self.online():
+            return
+        if os.name != 'nt':
+            raise OSError('Рабочий диспетчер рассчитан на Windows')
+        self.directory.mkdir(parents=True, exist_ok=True)
+        # Serialize concurrent demand starts, without any global startup registration.
+        import msvcrt
+        with (self.directory / 'startup.lock').open('a+b') as lock:
+            lock.seek(0)
+            if not lock.read(1):
+                lock.write(b'0'); lock.flush()
+            deadline = time.monotonic() + 12
+            while True:
+                lock.seek(0)
+                try:
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1); break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError('Диспетчер уже запускается')
+                    time.sleep(.1)
+            try:
+                if self.online():
+                    return
+                with (self.directory / 'service.log').open('ab') as log:
+                    subprocess.Popen([sys.executable, '-X', 'utf8', '-u', str(ROOT / 'service.py'),
+                                      '--state-dir', str(self.directory), '--port', str(self.port)],
+                        cwd=str(ROOT), stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                        creationflags=subprocess.CREATE_NO_WINDOW)
+                for _ in range(60):
+                    time.sleep(.1)
+                    if self.online():
+                        return
+                raise RuntimeError('Не запустился диспетчер; см. state/service.log')
+            finally:
+                lock.seek(0); msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+
+    def status(self, live=False):
+        # No demand-start for status. Disk history is sufficient while stopped.
+        if self.online():
+            result = self.http('/api/status'); result['broker_running'] = True
+        else:
+            result = Desk(self.directory).snapshot(); result['broker_running'] = False
+        if live:
+            import telemetry
+            result['telemetry'] = telemetry.snapshot()
+        return result
+
+    def submit(self, spec):
+        from core import validate
+        validate(spec)  # Reject malformed submissions before starting a service.
+        self.ensure()
+        receipt = self.http('/api/submit', spec)
+        receipts = self.directory / 'receipts'; receipts.mkdir(exist_ok=True)
+        receipt_path = receipts / (receipt['job']['id'] + '.json')
+        receipt_path.write_text(json.dumps(receipt, ensure_ascii=False, indent=2), 'utf-8')
+        return receipt
+
+    def action(self, job_id, token, action, **kwargs):
+        self.ensure()
+        return self.http('/api/action', {'job_id': job_id, 'token': token, 'action': action, **kwargs})
+
+    def wait(self, job_id, seconds=3600, until='terminal'):
+        self.ensure()
+        return self.http('/api/wait', {'job_id': job_id, 'seconds': seconds, 'until': until}, timeout=seconds+10)
+
+    def follow(self, job_id, until='terminal'):
+        while True:
+            result = self.wait(job_id, 3600, until)
+            if not result.get('timed_out'):
+                return result
+
+    @contextmanager
+    def lease(self, spec):
+        if spec.get('kind') != 'lease':
+            raise ValueError('Для контекстной аренды укажите kind=lease')
+        receipt = self.submit(spec); job_id = receipt['job']['id']; token = receipt['token']
+        granted = self.follow(job_id, 'granted')['job']
+        if granted['state'] != 'active':
+            raise RuntimeError('Аренда не выдана: ' + granted['state'])
+        stop = threading.Event(); errors = []
+        def renew():
+            while not stop.wait(60):
+                try:
+                    self.action(job_id, token, 'renew')
+                except Exception as error:
+                    errors.append(str(error)); return
+        thread = threading.Thread(target=renew, daemon=True); thread.start()
+        try:
+            yield receipt
+        except BaseException:
+            # A failing external application may retain models. Hold stale; don't claim cleanup.
+            raise
+        else:
+            if errors:
+                raise RuntimeError('Не удалось продлить аренду; она сохранена для сверки: ' + errors[0])
+            self.action(job_id, token, 'release', resources_released=True)
+        finally:
+            stop.set(); thread.join(timeout=10)
+
+
+def compact(state):
+    return {**{k: state[k] for k in ('app', 'revision', 'broker_running', 'telemetry') if k in state},
+            'counts':{s:sum(j['state']==s for j in state['jobs']) for s in sorted({j['state'] for j in state['jobs']})},
+            'jobs': [{k: j[k] for k in ('id', 'owner', 'state', 'reason', 'result')} |
+                     {'title': j['spec']['title'], 'profile': j['spec']['profile']} for j in state['jobs'][:16]]}

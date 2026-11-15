@@ -1,0 +1,217 @@
+"""Own S2FM worker on a non-input Win32 desktop, with a renewable resource lease."""
+import ctypes
+from ctypes import wintypes
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+import threading
+from contextlib import contextmanager
+from native_client import canonical_owner
+from datetime import datetime
+
+HERE=Path(__file__).resolve().parent
+PROJECT=Path(r'@PROJECT@')
+SDK=Path(r'@SDK@')
+STATE=HERE/'worker_state.json'
+RPC=PROJECT/'_mcp_rpc'
+OWNER=None
+LAUNCH_TOKEN=None
+# MCP transports inherit a minimal environment. NVML needs these ordinary Windows
+# directory variables too; no credentials or global environment settings are changed.
+for variable,value in {'WINDIR':r'C:\Windows','SYSTEMDRIVE':'C:',
+        'PROGRAMDATA':r'C:\ProgramData','ALLUSERSPROFILE':r'C:\ProgramData',
+        'ProgramFiles':r'C:\Program Files','ProgramW6432':r'C:\Program Files',
+        'ProgramFiles(x86)':r'C:\Program Files (x86)',
+        'CommonProgramFiles':r'C:\Program Files\Common Files',
+        'CommonProgramW6432':r'C:\Program Files\Common Files',
+        'CommonProgramFiles(x86)':r'C:\Program Files (x86)\Common Files'}.items():
+    os.environ.setdefault(variable,value)
+sys.path.insert(0,r'@DESK@')
+from client import Client
+kernel=ctypes.WinDLL('kernel32',use_last_error=True)
+user=ctypes.WinDLL('user32',use_last_error=True)
+kernel.CreateMutexW.argtypes=[ctypes.c_void_p,wintypes.BOOL,wintypes.LPCWSTR]
+kernel.CreateMutexW.restype=wintypes.HANDLE
+kernel.CloseHandle.argtypes=[wintypes.HANDLE]
+user.CreateDesktopW.argtypes=[wintypes.LPCWSTR,ctypes.c_void_p,ctypes.c_void_p,wintypes.DWORD,wintypes.DWORD,ctypes.c_void_p]
+user.CreateDesktopW.restype=wintypes.HANDLE
+user.CloseDesktop.argtypes=[wintypes.HANDLE]
+
+class StartupInfo(ctypes.Structure):
+    _fields_=[('cb',wintypes.DWORD),('lpReserved',wintypes.LPWSTR),('lpDesktop',wintypes.LPWSTR),
+              ('lpTitle',wintypes.LPWSTR),('dwX',wintypes.DWORD),('dwY',wintypes.DWORD),
+              ('dwXSize',wintypes.DWORD),('dwYSize',wintypes.DWORD),('dwXCountChars',wintypes.DWORD),
+              ('dwYCountChars',wintypes.DWORD),('dwFillAttribute',wintypes.DWORD),('dwFlags',wintypes.DWORD),
+              ('wShowWindow',wintypes.WORD),('cbReserved2',wintypes.WORD),('lpReserved2',ctypes.c_void_p),
+              ('hStdInput',wintypes.HANDLE),('hStdOutput',wintypes.HANDLE),('hStdError',wintypes.HANDLE)]
+class ProcessInfo(ctypes.Structure):
+    _fields_=[('process',wintypes.HANDLE),('thread',wintypes.HANDLE),('pid',wintypes.DWORD),('tid',wintypes.DWORD)]
+kernel.CreateProcessW.argtypes=[wintypes.LPCWSTR,wintypes.LPWSTR,ctypes.c_void_p,ctypes.c_void_p,wintypes.BOOL,
+                              wintypes.DWORD,ctypes.c_void_p,wintypes.LPCWSTR,ctypes.POINTER(StartupInfo),ctypes.POINTER(ProcessInfo)]
+kernel.CreateProcessW.restype=wintypes.BOOL
+kernel.GetExitCodeProcess.argtypes=[wintypes.HANDLE,ctypes.POINTER(wintypes.DWORD)]
+kernel.TerminateProcess.argtypes=[wintypes.HANDLE,wintypes.UINT]
+
+class DesktopProcess:
+    def __init__(self,args,cwd,env,desktop):
+        startup=StartupInfo();startup.cb=ctypes.sizeof(startup);startup.lpDesktop=desktop
+        info=ProcessInfo()
+        command=ctypes.create_unicode_buffer(subprocess.list2cmdline(args))
+        environment=ctypes.create_unicode_buffer('\0'.join(k+'='+v for k,v in sorted(env.items(),key=lambda item:item[0].casefold()))+'\0\0')
+        if not kernel.CreateProcessW(args[0],command,None,None,False,0x400,environment,str(cwd),ctypes.byref(startup),ctypes.byref(info)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        self.pid=info.pid;self.handle=info.process;self.returncode=None
+        kernel.CloseHandle(info.thread)
+    def poll(self):
+        code=wintypes.DWORD()
+        if not kernel.GetExitCodeProcess(self.handle,ctypes.byref(code)):raise ctypes.WinError(ctypes.get_last_error())
+        self.returncode=None if code.value==259 else code.value
+        return self.returncode
+    def terminate(self):
+        if not kernel.TerminateProcess(self.handle,1):raise ctypes.WinError(ctypes.get_last_error())
+    def wait(self,timeout):
+        deadline=time.monotonic()+timeout
+        while self.poll() is None:
+            if time.monotonic()>deadline:raise TimeoutError('Worker did not exit')
+            time.sleep(0.1)
+        return self.returncode
+
+def state(**data):
+    data['launcher_pid']=os.getpid()
+    if OWNER: data['owner']=OWNER
+    if LAUNCH_TOKEN: data['launch_token']=LAUNCH_TOKEN
+    content=json.dumps(data,indent=2)
+    if getattr(state,'previous',None)==content:return
+    temp=STATE.with_suffix('.'+str(os.getpid())+'.tmp')
+    temp.write_text(content,encoding='utf-8')
+    for attempt in range(40):
+        try:os.replace(temp,STATE);break
+        except PermissionError:
+            if attempt==39:raise
+            time.sleep(.025)
+    state.previous=content
+
+@contextmanager
+def owned_lease(spec):
+    client=Client()
+    receipt=client.submit(spec)
+    job_id=receipt['job']['id']; token=receipt['token']
+    state(state='waiting_for_resources',job_id=job_id)
+    granted=client.follow(job_id,'granted')['job']
+    if granted['state'] != 'active':
+        state(state='cancelled' if granted['state']=='cancelled' else 'failed',job_id=job_id,
+              error='Resource lease was not granted: '+granted['state'])
+        raise RuntimeError('Resource lease was not granted: '+granted['state'])
+    stop=threading.Event(); errors=[]
+    def renew():
+        while not stop.wait(60):
+            try: client.action(job_id,token,'renew')
+            except Exception as error: errors.append(str(error)); return
+    thread=threading.Thread(target=renew,daemon=True);thread.start()
+    try:
+        yield receipt
+        if errors: raise RuntimeError('Lease renewal failed; retaining lease: '+errors[0])
+        result=client.action(job_id,token,'release',resources_released=True)
+        if result.get('state')!='released': raise RuntimeError('Resource release not confirmed')
+    finally:
+        stop.set();thread.join(timeout=10)
+
+def main():
+    global OWNER,LAUNCH_TOKEN
+    LAUNCH_TOKEN=os.environ.get('CODEX_S2FM_LAUNCH_TOKEN','')
+    if not __import__('re').fullmatch(r'[0-9a-f]{32}',LAUNCH_TOKEN):raise ValueError('Invalid launch token')
+    OWNER=canonical_owner(os.environ.get('CODEX_S2FM_MCP_WORKER'))
+    mutex=kernel.CreateMutexW(None,False,'Local\\CodexS2FMBackgroundWorker')
+    if not mutex:raise ctypes.WinError(ctypes.get_last_error())
+    if ctypes.get_last_error()==183:
+        kernel.CloseHandle(mutex)
+        return
+    if ctypes.windll.shell32.IsUserAnAdmin():raise RuntimeError('Worker must not run as administrator')
+    RPC.mkdir(exist_ok=True)
+    (RPC/'inbox').mkdir(exist_ok=True);(RPC/'outbox').mkdir(exist_ok=True)
+    probe_env=dict(os.environ,PYTHONHOME=r'@PY312@')
+    probe_result=HERE/'worker_network_check.json'
+    subprocess.run([str(SDK/'_guard_tools/csdk_net_probe.exe'),
+                    r'@GUARD@\tools\probe_network.py',str(probe_result)],
+                   env=probe_env,timeout=15,check=True,creationflags=subprocess.CREATE_NO_WINDOW)
+    probe=json.loads(probe_result.read_text())
+    if any(probe[ip].get('winerror')!=10013 for ip in ('1.1.1.1','8.8.8.8')):
+        raise RuntimeError('Direct network block is not effective')
+    spec={'owner':OWNER,'key':'s2fm-background-'+datetime.now().strftime('%Y%m%d-%H%M%S'),
+          'title':'S2FM native MCP background worker','kind':'lease','profile':'unity',
+          'ram_mib':6144,'commit_mib':8192,'vram_mib':6144,'cpu_percent':35,'expected_seconds':7200}
+    state(state='waiting_for_resources')
+    deferred_error=None
+    with owned_lease(spec) as receipt:
+        job_id=receipt['job']['id']
+        desktop_name='CodexS2FM_'+OWNER.replace('-','')
+        desktop=user.CreateDesktopW(desktop_name,None,None,0,0xC7,None)
+        process=None
+        try:
+            if not desktop:raise ctypes.WinError(ctypes.get_last_error())
+            args=[str(SDK/'game/bin/win64/deadlock.exe'),'-allowmultiple','-insecure','-clientonly',
+                  '-danger_mode_ignore_schema_mismatches','-tools','-multiple_tools_instances',
+                  '-novconsole','-panoconsole','-addon','deadlock_sfm_check','-condebug','-console',
+                  '-windowed','-w','640','-h','360','-novid','+fps_max','30',
+                  '+show_tool','s2fm_mcp','+path']
+            environment=dict(os.environ,__COMPAT_LAYER='RunAsInvoker',CODEX_S2FM_MCP_WORKER=OWNER)
+            process=DesktopProcess(args,SDK,environment,'winsta0\\'+desktop_name)
+            state(state='starting',pid=process.pid,job_id=job_id,desktop=desktop_name,desktop_switched=False)
+            deadline=time.monotonic()+180
+            launched_at=time.time()
+            while process.poll() is None:
+                ready=RPC/'bridge_status.json'
+                bridge=json.loads(ready.read_text(encoding='utf-8')) if ready.exists() else {}
+                if bridge.get('pid')==process.pid and bridge.get('owner')==OWNER and bridge.get('desktop')==desktop_name:
+                    state(state='running' if bridge.get('state')=='ready' else 'bridge_failed',
+                          pid=process.pid,job_id=job_id,desktop=desktop_name,bridge=bridge,desktop_switched=False)
+                    if bridge.get('state') in ('failed','no_qapplication'):
+                        process.terminate();process.wait(timeout=15)
+                        break
+                elif (HERE/('worker_cancel_'+str(os.getpid())+'.json')).exists():
+                    cancel_path=HERE/('worker_cancel_'+str(os.getpid())+'.json')
+                    cancel=json.loads(cancel_path.read_text(encoding='utf-8'))
+                    if cancel.get('owner')!=OWNER or cancel.get('launcher_pid')!=os.getpid() or cancel.get('launch_token')!=LAUNCH_TOKEN:
+                        raise RuntimeError('Invalid startup cancellation request')
+                    cancel_path.unlink()
+                    process.terminate();process.wait(timeout=15)
+                    state(state='startup_cancelled',job_id=job_id,pid=process.pid)
+                    break
+                elif (SDK/'game/citadel/console.log').exists() and (SDK/'game/citadel/console.log').stat().st_mtime>=launched_at and 'NVAPI_ACCESS_DENIED' in (SDK/'game/citadel/console.log').read_text(errors='replace')[-2000:]:
+                    process.terminate();process.wait(timeout=15)
+                    state(state='startup_failed',job_id=job_id,error='NVIDIA driver initialization was denied; no bridge or document opened')
+                    break
+                elif time.monotonic()>deadline:
+                    # No document can have been edited through an unstarted bridge.
+                    process.terminate();process.wait(timeout=15)
+                    state(state='startup_failed',job_id=job_id,error='Native tool did not initialize within 180 seconds')
+                    break
+                time.sleep(1)
+            if process.poll() is not None:
+                state(state='closed',exit_code=process.returncode,job_id=job_id)
+        except BaseException as error:
+            if process is not None and process.poll() is None:
+                raise  # Running process: retain lease; never report a false release.
+            deferred_error=error
+        finally:
+            if process is None or process.poll() is not None:
+                if process is not None:kernel.CloseHandle(process.handle)
+                if desktop:user.CloseDesktop(desktop)
+    state(state='failed_released' if deferred_error else 'released',job_id=job_id,
+          pid=process.pid if process else None, process_exited=True, error=str(deferred_error) if deferred_error else None)
+    kernel.CloseHandle(mutex)
+    if deferred_error: raise deferred_error
+
+if __name__=='__main__':
+    sys.stdout=(HERE/'worker.stdout.log').open('a',encoding='utf-8',buffering=1)
+    sys.stderr=(HERE/'worker.stderr.log').open('a',encoding='utf-8',buffering=1)
+    try:main()
+    except Exception as error:
+        if OWNER and (not STATE.exists() or json.loads(STATE.read_text(encoding='utf-8')).get('launcher_pid')==os.getpid()):
+            current=json.loads(STATE.read_text(encoding='utf-8')) if STATE.exists() else {}
+            if current.get('state') not in ('failed_released','cancelled'):
+                state(state='failed',job_id=current.get('job_id'),error=str(error))
+        raise

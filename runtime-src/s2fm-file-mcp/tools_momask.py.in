@@ -1,0 +1,40 @@
+"""MCP text-to-motion and immediate saved-scene application, without UI input."""
+from api_errors import safe_tools
+import json,math,re
+from pathlib import Path
+import momask_backend as backend
+import motion_import
+
+def register(mcp,read_scene,write_copy):
+    tool=safe_tools(mcp)
+
+    @tool()
+    def get_momask_status() -> dict:
+        """Read local installation/provenance without loading weights, starting GPU or generation."""
+        return backend.status()
+
+    @tool()
+    def generate_motion_from_text(owner: str,prompt: str,seconds: float=4,seed: int=10107,generation_id: str|None=None) -> dict:
+        """Generate new local 20fps skeletal motion from text using installed MoMask and the resource queue. Duration 2..9.8s in .2s steps. Blocks in code for the job; use a long client timeout. Returns a real BVH and approved normalized JSON after successful inference. No S2FM render or exact reference-dance identity is implied. Reuse the same generation_id and identical request to recover an existing job."""
+        return backend.generate(owner,prompt,seconds,seed,generation_id)
+
+    @tool()
+    def generate_and_apply_motion(owner: str,prompt: str,scene: str,model: str,output_name: str,
+                                   start: float,seconds: float=4,seed: int=10107,
+                                   generation_id: str|None=None,sample_rate: float=24,
+                                   preserve_clavicle_bind: bool=True,align_terminal_hands: bool=True) -> dict:
+        """Generate with local MoMask, then bake motion directly into an EXISTING hero rig in a NEW saved S2FM copy. Start is raw DMX clip time, not necessarily shot seconds. Requires a prepared hero/root/shot; does not open the editor or hide weapons automatically. Returns a saved scene and generator evidence; validate hands, floor, camera and animation by native rendering separately."""
+        if isinstance(start,bool) or not isinstance(start,(int,float)) or not math.isfinite(start):raise ValueError('Start must be a finite raw DMX time')
+        if isinstance(sample_rate,bool) or not isinstance(sample_rate,(int,float)) or not math.isfinite(sample_rate) or not 1<=sample_rate<=120:raise ValueError('Sample rate must be 1..120')
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9 _-]{0,100}\.dmx',output_name):raise ValueError('Use a new ASCII DMX output name')
+        _,text=read_scene(scene)
+        from skeleton_pose import SkeletonScene
+        SkeletonScene(text,model)
+        result=backend.generate(owner,prompt,seconds,seed,generation_id)
+        if not result['complete']:return result
+        motion=json.loads(Path(result['motion_json']).read_text(encoding='utf8'))
+        changed,edit=motion_import.import_motion(text,model,motion,start,start+seconds,sample_rate,
+            root_translation='scaled',reset_unmapped=True,preserve_clavicle_bind=preserve_clavicle_bind,
+            align_terminal_hands=align_terminal_hands)
+        return {'generation':result,'scene':write_copy(changed,output_name),'edit':edit,
+                'editor_reloaded':False,'render_verified':False}

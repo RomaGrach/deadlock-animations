@@ -1,0 +1,22 @@
+---
+name: s2fm-deadlock
+description: Build Deadlock scenes in S2FM through a local MCP, use heroes, mocap or optional local MoMask motion, bake rigs and effects, and validate background renders. Use for staged animation and dance Reels; use deadlock-reels for gameplay and replay capture.
+---
+
+# S2FM and Deadlock
+
+On a new computer read [setup](references/setup.md) first. Obtain the user's machine-config path and locate its runtime_root/s2fm-file-mcp. This skill needs the accompanying runtime source package and a compatible separately installed SDK; do not assume a tool exists because a past report named it. Read the current bridge schemas before choosing arguments.
+
+Use a callable native MCP when available. Otherwise use the configured bridge Python and call.py; no --tool lists schemas, --calls-file keeps a compound lifecycle in one connection. Read actual results and errors.
+
+- No Computer Use, mouse/keyboard input, visible windows, focus stealing or desktop switching. Do not control the user's editor. Original Steam files are read-only for S2FM; edit new scene copies.
+- [Scene files](references/scene.md): saved DMX versus the open document, native operations and raw timing.
+- [Background lifecycle](references/background.md): owner UUID, shared resource queue, one connection, render completion and cleanup.
+- [Workflow](references/workflow.md): build/import/checkpoint/reload/render in one session.
+- [Rigging](references/rigging.md): real bind pose, retargeting, baked IK and effects.
+- [Mocap](references/mocap.md): ready motion, optional MoMask, hands, accessories, cloth and reference choreography.
+- [Verification](references/verification.md): technical evidence plus review of the actual motion.
+
+Prefer existing captured motion or a validated generator to inventing full-body acting with a few arbitrary bone poses. Match the requested map/location, action, reference music and camera motion. Do not substitute another bar, random music or a vaguely similar dance and call it a reference match.
+
+Status and schema inspection must not start a GPU application. Keep unused Blender, Unity, ComfyUI and generation backends off. A queued task, a response or a file is not a visually verified scene. If an operation is unsupported, report the exact missing dependency or implementation and a concrete next step.

@@ -1,0 +1,147 @@
+"""MoMask local inference: prompt to 20-fps BVH + normalized skeleton JSON.
+
+Run the GPU path only through the workstation resource desk. Model loading and
+inference occur only for an explicit invocation; --check never loads a model.
+"""
+import argparse
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import sys
+import time
+
+ROOT=Path(__file__).resolve().parent
+REPO=ROOT/'repo'
+OUTPUTS=ROOT/'outputs'
+CLIP_CACHE=ROOT/'weights'/'clip'
+MASK='t2m_nlayer8_nhead6_ld384_ff1024_cdp0.1_rvq6ns'
+RES='tres_nlayer8_ld384_ff1024_rvq6ns_cdp0.2_sw'
+VQ='rvq_nq6_dc512_nc512_noshare_qdp0.2'
+
+
+def files():
+    base=REPO/'checkpoints'/'t2m'
+    return [CLIP_CACHE/'ViT-B-32.pt',base/MASK/'opt.txt',base/MASK/'model'/'latest.tar',
+            base/RES/'opt.txt',base/RES/'model'/'net_best_fid.tar',base/VQ/'opt.txt',
+            base/VQ/'model'/'net_best_fid.tar',base/VQ/'meta'/'mean.npy',base/VQ/'meta'/'std.npy',
+            REPO/'visualization'/'data'/'template.bvh']
+
+
+def normalize_animation(anim, requested_seconds, prompt, seed):
+    import numpy as np
+    count,joints=anim.positions.shape[:2]
+    if count<2 or joints!=22 or not np.isfinite(anim.positions).all() or not np.isfinite(anim.rotations.qs).all():
+        raise ValueError('Generated animation has invalid shape or non-finite values')
+    names=list(anim.names);parents=list(map(int,anim.parents));offsets=anim.offsets.tolist()
+    bones=[{'name':name,'parent':None if parents[i]<0 else names[parents[i]],
+            'position':offsets[i],'quaternion':[0.,0.,0.,1.]} for i,name in enumerate(names)]
+    frames=[]
+    for i in range(count):
+        qs=anim.rotations.qs[i]
+        positions=anim.positions[i].copy()
+        # BVH root is hierarchy OFFSET plus animated translation channels.
+        positions[0] += anim.offsets[0]
+        frames.append({'time':round(i/20,9),'positions':positions.tolist(),
+                       'rotations':[[float(q[1]),float(q[2]),float(q[3]),float(q[0])] for q in qs]})
+    # 80 frames at 20 fps represent 4 s but last sampled instant is 3.95 s.
+    # Add one explicit held terminal sample for consumers requiring inclusive end.
+    end=round(float(requested_seconds),9)
+    hold=0.0
+    if end>frames[-1]['time']:
+        hold=round(end-frames[-1]['time'],9)
+        frames.append({'time':end,'positions':frames[-1]['positions'],'rotations':frames[-1]['rotations']})
+    return {'coordinate_system':'three_y_up','forward_axis':'+Z','units_per_meter':None,
+            'units_note':'MoMask template skeleton units; retargeter uses relative leg length',
+            'fps':20.0,'bones':bones,'frames':frames,
+            'source':{'format':'MoMask generated 22-joint BVH','prompt':prompt,'seed':seed,
+                      'bvh_reference':'hierarchy offsets with identity rest quaternion; first animation frame retained',
+                      'native_frames':count,'terminal_hold_seconds':hold,'duration_seconds':requested_seconds,
+                      'root_translation':'BVH root OFFSET + translation channels',
+                      'foot_ik':False}}
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--check',action='store_true',help='Only inspect local files; does not load a model or GPU')
+    parser.add_argument('--prompt',default='')
+    parser.add_argument('--seconds',type=float,default=4.0)
+    parser.add_argument('--seed',type=int,default=10107)
+    parser.add_argument('--device',default='cuda:0',choices=['cuda:0','cpu'])
+    parser.add_argument('--timesteps',type=int,default=18)
+    parser.add_argument('--ik-iterations',type=int,default=100)
+    parser.add_argument('--output-name',default='')
+    args=parser.parse_args()
+    missing=[str(p) for p in files() if not p.is_file()]
+    if args.check:
+        print(json.dumps({'ready':not missing,'check_scope':'required_files_only','missing':missing,'model_load':False,'gpu_start':False},ensure_ascii=False));return
+    if missing:raise FileNotFoundError('Required MoMask files missing: '+str(missing))
+    if not args.prompt.strip() or len(args.prompt)>1000:raise ValueError('Provide a nonempty prompt up to 1000 characters')
+    if not math.isfinite(args.seconds) or not 2<=args.seconds<=9.8:raise ValueError('seconds must be between 2 and 9.8')
+    nframes=round(args.seconds*20)
+    if nframes%4 or abs(nframes/20-args.seconds)>1e-6:raise ValueError('seconds must be a multiple of 0.2 seconds')
+    if not 1<=args.timesteps<=30 or not 1<=args.ik_iterations<=200:raise ValueError('Invalid inference limits')
+    import re
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,80}',args.output_name):raise ValueError('output-name must be a new ASCII folder name')
+    output=OUTPUTS/args.output_name
+    OUTPUTS.mkdir(exist_ok=True)
+    output.mkdir(exist_ok=False)
+    os.environ.setdefault('MPLCONFIGDIR',str(ROOT/'cache'/'matplotlib'))
+    os.environ.setdefault('TMP',str(ROOT/'cache'/'tmp'))
+    os.environ.setdefault('TEMP',str(ROOT/'cache'/'tmp'))
+    os.chdir(REPO);sys.path.insert(0,str(REPO))
+    import numpy as np
+    import torch
+    import clip
+    original_clip_load=clip.load
+    def local_clip(name,*a,**kw):
+        kw['download_root']=str(CLIP_CACHE)
+        return original_clip_load(name,*a,**kw)
+    clip.load=local_clip
+    from gen_t2m import load_vq_model, load_res_model, load_trans_model
+    from utils.get_opt import get_opt
+    from utils.fixseed import fixseed
+    from utils.motion_process import recover_from_ric
+    from visualization.joints2bvh import Joint2BVHConvertor
+    torch.set_num_threads(4)
+    device=torch.device(args.device)
+    if device.type=='cuda' and not torch.cuda.is_available():raise RuntimeError('CUDA requested but unavailable')
+    fixseed(args.seed)
+    model_opt=get_opt(str(REPO/'checkpoints'/'t2m'/MASK/'opt.txt'),device=device)
+    vq_opt=get_opt(str(REPO/'checkpoints'/'t2m'/VQ/'opt.txt'),device=device)
+    vq_opt.dim_pose=263
+    vq,vq_opt=load_vq_model(vq_opt)
+    model_opt.num_tokens=vq_opt.nb_code;model_opt.num_quantizers=vq_opt.num_quantizers;model_opt.code_dim=vq_opt.code_dim
+    residual_opt=get_opt(str(REPO/'checkpoints'/'t2m'/RES/'opt.txt'),device=device)
+    class Opt: pass
+    opt=Opt();opt.device=device;opt.name=MASK
+    residual=load_res_model(residual_opt,vq_opt,opt)
+    model=load_trans_model(model_opt,opt,'latest.tar')
+    for item in (vq,residual,model):item.eval();item.to(device)
+    mean=np.load(REPO/'checkpoints'/'t2m'/VQ/'meta'/'mean.npy')
+    std=np.load(REPO/'checkpoints'/'t2m'/VQ/'meta'/'std.npy')
+    lengths=torch.tensor([nframes//4],device=device,dtype=torch.long)
+    started=time.monotonic()
+    with torch.no_grad():
+        tokens=model.generate([args.prompt],lengths,timesteps=args.timesteps,cond_scale=4,
+                              temperature=1,topk_filter_thres=.9,gsample=False)
+        tokens=residual.generate(tokens,[args.prompt],lengths,temperature=1,cond_scale=5)
+        features=vq.forward_decoder(tokens).detach().cpu().numpy()[0][:nframes]
+        joint=recover_from_ric(torch.from_numpy(features*std+mean).float(),22).numpy()
+    converter=Joint2BVHConvertor()
+    bvh=output/'motion.bvh'
+    anim,_=converter.convert(joint,filename=str(bvh),iterations=args.ik_iterations,foot_ik=False)
+    normalized=normalize_animation(anim,args.seconds,args.prompt,args.seed)
+    json_path=output/'motion.json';json_path.write_text(json.dumps(normalized,ensure_ascii=False,separators=(',',':')),encoding='utf8')
+    manifest={'prompt':args.prompt,'duration_seconds':args.seconds,'seed':args.seed,'device':args.device,
+              'frames_bvh':len(anim.positions),'frames_normalized':len(normalized['frames']),
+              'elapsed_seconds':round(time.monotonic()-started,2),'bvh':str(bvh),'normalized_json':str(json_path),
+              'bvh_sha256':hashlib.sha256(bvh.read_bytes()).hexdigest(),
+              'normalized_sha256':hashlib.sha256(json_path.read_bytes()).hexdigest(),
+              'weights_source':'official MoMask HumanML3D checkpoint archive',
+              'limitations':'No semantic motion quality, contact, live S2FM, or rendered outcome guaranteed.'}
+    (output/'generation_manifest.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding='utf8')
+    print(json.dumps(manifest,ensure_ascii=False))
+
+if __name__=='__main__':main()

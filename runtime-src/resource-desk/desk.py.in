@@ -1,0 +1,60 @@
+"""Command line entry point for all projects/chats; no third-party dependencies."""
+import argparse
+import json
+import os
+from pathlib import Path
+import sys
+
+from client import Client, compact
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Личная очередь GPU / RAM. Ожидание выполняется кодом.')
+    sub = parser.add_subparsers(dest='action', required=True)
+    status = sub.add_parser('status'); status.add_argument('--live', action='store_true')
+    submit = sub.add_parser('submit'); submit.add_argument('--request', type=Path, required=True)
+    submit.add_argument('--wait', action='store_true')
+    wait = sub.add_parser('wait'); wait.add_argument('job_id'); wait.add_argument('--until', choices=['terminal','granted'], default='terminal')
+    action = sub.add_parser('action'); action.add_argument('job_id'); action.add_argument('operation', choices=['cancel','renew','release','note','priority'])
+    action.add_argument('--token'); action.add_argument('--resources-released', action='store_true')
+    action.add_argument('--text'); action.add_argument('--priority', type=int)
+    sub.add_parser('open')
+    args = parser.parse_args(); client = Client()
+    if args.action == 'status':
+        result = compact(client.status(args.live))
+    elif args.action == 'submit':
+        spec = json.loads(args.request.read_text('utf-8-sig'))
+        spec.setdefault('owner', os.environ.get('CODEX_THREAD_ID', ''))
+        receipt = client.submit(spec)
+        result = receipt
+        if args.wait:
+            result = client.follow(receipt['job']['id'], 'granted' if spec['kind'] == 'lease' else 'terminal')
+    elif args.action == 'wait':
+        result = client.follow(args.job_id, args.until)
+    elif args.action == 'action':
+        token = args.token
+        if not token:
+            path = client.directory / 'receipts' / (args.job_id + '.json')
+            token = json.loads(path.read_text('utf-8'))['token']
+        options = {}
+        if args.resources_released: options['resources_released'] = True
+        if args.text is not None: options['text'] = args.text
+        if args.priority is not None: options['priority'] = args.priority
+        result = client.action(args.job_id, token, args.operation, **options)
+    else:
+        client.ensure()
+        os.startfile(client.base)
+        result = {'url': client.base}
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    job = result.get('job', result)
+    if job.get('state') in ('failed', 'cancelled', 'interrupted', 'stale'):
+        return 2
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        raise SystemExit(main())
+    except (ValueError, OSError, RuntimeError) as error:
+        print(json.dumps({'error': str(error)}, ensure_ascii=False), file=sys.stderr)
+        raise SystemExit(1)

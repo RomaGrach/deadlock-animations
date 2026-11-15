@@ -1,0 +1,12 @@
+"""CPU-only resource discovery tools for installed SDK manifests."""
+def register(mcp):
+    import asset_catalog
+    @mcp.tool()
+    def find_deadlock_resources(kind: str='all',query: str='',limit: int=50,offset: int=0) -> dict:
+        """Search SDK and addon VPK manifest filenames for models, particles, materials, sounds, soundevents and animation resources. Results do not claim runtime availability."""
+        return asset_catalog.find_resources(kind,query,limit,offset)
+
+    @mcp.tool()
+    def find_deadlock_maps(query: str='',limit: int=50,offset: int=0) -> dict:
+        """Find installed SDK map VPK filenames and their derived map asset paths; this does not load or validate a map in the engine."""
+        return asset_catalog.find_maps(query,limit,offset)

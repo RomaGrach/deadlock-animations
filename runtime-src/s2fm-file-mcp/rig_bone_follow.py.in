@@ -1,0 +1,112 @@
+"""Bake one existing skeleton bone to follow another using actual saved rig data.
+
+Transforms are model-local, quaternions XYZW. Bind reference is decoded from
+VMDL and checked against this DMX rig; this is sampled FK, not a live constraint.
+"""
+import math
+import skeleton_pose as sk
+import rig_retarget
+import scene_authoring as dm
+
+
+def _vector(value,n,label):
+    if not isinstance(value,(tuple,list)) or len(value)!=n or any(isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) or abs(v)>1e7 for v in value):
+        raise ValueError('Invalid '+label)
+    value=[float(x) for x in value]
+    if n==4:
+        if abs(sum(v*v for v in value)-1)>0.001:raise ValueError(label+' must be normalized XYZW')
+        value=sk.qnorm(value)
+    return value
+
+
+def _times(raw_times):
+    if not isinstance(raw_times,(tuple,list)) or not 2<=len(raw_times)<=1000:
+        raise ValueError('Provide 2..1000 raw-time samples')
+    if any(isinstance(t,bool) or not isinstance(t,(int,float)) or not math.isfinite(t) or abs(t)>86400 for t in raw_times):
+        raise ValueError('Invalid raw time')
+    result=[float(t) for t in raw_times];ticks=[round(x*10000) for x in result]
+    if any(a>=b for a,b in zip(ticks,ticks[1:])):
+        raise ValueError('Sample times must increase at DMX 0.0001s resolution')
+    return result
+
+
+def _chain(scene,bone):
+    seen=set();result=[]
+    while bone is not None:
+        if bone in seen or bone not in scene.bones:raise ValueError('Invalid or cyclic bone hierarchy')
+        seen.add(bone);result.append(bone);bone=scene.bones[bone]['parent']
+    return result
+
+
+def bake_bone_follow(text,model,driven_bone,follow_bone,raw_times,reference_mode='bind',reference_time=None,local_offset=None,local_rotation=None):
+    """Return a new DMX text and report; follows a bone at discrete raw times.
+
+    Bind reference takes the original model's rest relative transform; sampled
+    reference instead takes the specified raw-time pose. Explicit offset and/or
+    rotation override corresponding components of that relative transform.
+    """
+    times=_times(raw_times)
+    if reference_mode not in ('bind','sampled'):raise ValueError('reference_mode must be bind or sampled')
+    if reference_mode=='bind' and reference_time is not None:raise ValueError('reference_time only applies to sampled reference mode')
+    if reference_mode=='sampled' and (isinstance(reference_time,bool) or not isinstance(reference_time,(int,float)) or not math.isfinite(reference_time) or abs(reference_time)>86400):
+        raise ValueError('Sampled reference requires an explicit finite reference_time')
+    explicit_offset=None if local_offset is None else _vector(local_offset,3,'local_offset')
+    explicit_rotation=None if local_rotation is None else _vector(local_rotation,4,'local_rotation')
+    scene=sk.SkeletonScene(text,model)
+    driven=scene.resolve_bone(driven_bone);follow=scene.resolve_bone(follow_bone)
+    if driven==follow:raise ValueError('Driven and follow bones must differ')
+    driven_chain=_chain(scene,driven);follow_chain=_chain(scene,follow)
+    if driven in follow_chain:raise ValueError('Cannot follow a descendant of the driven bone')
+    parent=scene.bones[driven]['parent']
+    transforms=[scene.bones[i]['transform_id'] for i in set(driven_chain+follow_chain)]
+    timing=scene._validate_transform_timeframes(transforms)
+    if timing is None:raise ValueError('Bone channels have no verifiable time mapping')
+    tid=scene.bones[driven]['transform_id']
+    if tid in scene._operator_refs:raise ValueError('Driven bone has unsupported operator/constraint references')
+    for field in ('position','orientation'):
+        if scene._log(tid,field)['channel'] is None:raise ValueError('Driven bone requires existing '+field+' channel')
+    # DMX FK currently stores rigid p/q, so reject a bind hierarchy whose scale
+    # would change that approximation materially, even in sampled reference mode.
+    import rig_bindpose
+    reference,bind_info=rig_retarget._bind_references(scene,times[0],[driven,follow])
+    bind_data=rig_bindpose.load_bindpose(bind_info['resource'])['bones']
+    scale_tolerance=0.001
+    max_scale_deviation=0.0
+    for path in (driven_chain,follow_chain):
+        cumulative=1.0
+        for bone_id in reversed(path):
+            scale=bind_data[scene.bones[bone_id]['name']]['scale']
+            cumulative*=scale
+            max_scale_deviation=max(max_scale_deviation,abs(scale-1),abs(cumulative-1))
+            if max_scale_deviation>scale_tolerance:
+                raise ValueError('Bone scale in active chain is incompatible with rigid FK; scale-aware evaluation required')
+    if reference_mode=='bind':
+        ref_driven,ref_follow=reference[driven],reference[follow]
+    else:
+        ref_driven=scene.sample_model_local(driven,reference_time)
+        ref_follow=scene.sample_model_local(follow,reference_time)
+    driven_p,driven_q=ref_driven;follow_p,follow_q=ref_follow
+    inv=sk.qinv(follow_q)
+    offset=explicit_offset if explicit_offset is not None else sk.qrotate(inv,sk.vsub(driven_p,follow_p))
+    rotation=explicit_rotation if explicit_rotation is not None else sk.qnorm(sk.qmul(inv,driven_q))
+    edits=[]
+    for t in times:
+        fp,fq=scene.sample_model_local(follow,t)
+        desired_p=sk.vadd(fp,sk.qrotate(fq,offset));desired_q=sk.qnorm(sk.qmul(fq,rotation))
+        pp,pq=scene.sample_model_local(parent,t) if parent is not None else ([0.,0.,0.],[0.,0.,0.,1.])
+        inverse=sk.qinv(pq)
+        local_p=sk.qrotate(inverse,sk.vsub(desired_p,pp));local_q=sk.qnorm(sk.qmul(inverse,desired_q))
+        edits.append((t,local_p,local_q))
+    changed,write=scene.write_channels({driven:edits})
+    model_block=dm.one(text,'DmeGameModel',scene.model_id)[2]
+    procedural=dm.attr(model_block,'evaluateProceduralBones') in ('1','true')
+    return changed,{'model':scene.model_name,'model_id':scene.model_id,
+        'driven_bone':scene.bones[driven]['name'],'driven_bone_id':driven,
+        'driven_parent':scene.bones[parent]['name'] if parent else None,
+        'follow_bone':scene.bones[follow]['name'],'follow_bone_id':follow,
+        'samples':len(times),'raw_times':times,'reference_mode':reference_mode,'reference_time':reference_time,
+        'reference_bind':bind_info,'max_active_chain_scale_deviation':max_scale_deviation,
+        'chain_scale_tolerance':scale_tolerance,'local_offset':offset,'local_rotation_xyzw':rotation,
+        'offset_override':explicit_offset is not None,'rotation_override':explicit_rotation is not None,
+        'timeframe':timing,'write':write,'runtime_verified':False,'procedural_bones_enabled':procedural,
+        'note':'FK follows saved channels at sampled times only. Scale deviations within the stated tolerance are approximated as rigid. Sampled references between output samples may change on repeat; pass a fixed offset for idempotence. Procedural bones, indirect operators and appearance require engine/render verification.'}

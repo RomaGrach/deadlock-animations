@@ -1,0 +1,8 @@
+{
+  "_note": "Initial admission estimates in MiB for this 12 GiB RTX 3060 / 32 GiB PC. These are not measured peaks or VRAM quotas. Existing Studio guards remain authoritative. Adjust after actual generation measurements.",
+  "image": {"ram_mib": 4096, "commit_mib": 12288, "vram_mib": 8192},
+  "video": {"ram_mib": 6144, "commit_mib": 12288, "vram_mib": 10240},
+  "mesh": {"ram_mib": 4096, "commit_mib": 12288, "vram_mib": 8192},
+  "triposr": {"ram_mib": 2048, "commit_mib": 8192, "vram_mib": 4096},
+  "text": {"ram_mib": 2048, "commit_mib": 6144, "vram_mib": 4096}
+}

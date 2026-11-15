@@ -1,0 +1,105 @@
+"""One MCP connection for this task, closed on exit. No persistent broker."""
+import argparse, asyncio, json, sys, os
+from pathlib import Path
+import time
+import uuid
+from mcp import Client, StdioServerParameters
+
+async def main():
+    parser=argparse.ArgumentParser()
+    parser.add_argument('--tool')
+    parser.add_argument('--arguments-file')
+    parser.add_argument('--calls-file')
+    parser.add_argument('--output',required=True)
+    parser.add_argument('--timeout',type=float,default=60)
+    args=parser.parse_args()
+    if args.tool and args.calls_file:raise SystemExit('Choose --tool or --calls-file')
+    if args.tool=='background_start':
+        raise SystemExit('background_start requires a long-lived MCP connection. For this one-shot client, use background_render_scene.')
+    root=Path(__file__).resolve().parent
+    calls=None
+    if args.calls_file:
+        calls=json.loads(Path(args.calls_file).read_text(encoding='utf-8-sig'))
+        if not isinstance(calls,list) or not 1<=len(calls)<=100:raise SystemExit('Expected 1..100 structured MCP calls')
+        if any(not isinstance(c,dict) or not isinstance(c.get('name'),str) or not isinstance(c.get('arguments',{}),dict) for c in calls):raise SystemExit('Malformed call list')
+    windows_environment=['WINDIR','SYSTEMDRIVE','PROGRAMDATA','ALLUSERSPROFILE',
+        'ProgramFiles','ProgramFiles(x86)','ProgramW6432','CommonProgramFiles',
+        'CommonProgramFiles(x86)','CommonProgramW6432','COMPUTERNAME','OS','USERDOMAIN',
+        'USERDOMAIN_ROAMINGPROFILE','LOGONSERVER','SESSIONNAME','NUMBER_OF_PROCESSORS',
+        'PROCESSOR_IDENTIFIER','PROCESSOR_LEVEL','PROCESSOR_REVISION','TMP']
+    environment={k:os.environ[k] for k in windows_environment if k in os.environ}
+    resource_calls=['background_start','background_render_scene','generate_motion_from_text','generate_and_apply_motion']
+    if args.tool in resource_calls or any(c['name'] in resource_calls for c in calls or []):
+        # The shared resource broker belongs outside this short-lived MCP client's
+        # child job, so closing our transport cannot terminate another chat's job.
+        sys.path.insert(0,r'@DESK@')
+        from client import Client as ResourceClient
+        ResourceClient().ensure()
+    transport=StdioServerParameters(command=sys.executable,args=['-X','utf8',str(root/'server.py')],cwd=str(root),env=environment)
+    async with Client(transport,raise_exceptions=False,read_timeout_seconds=args.timeout) as client:
+        if calls:
+            records=[];named={};owned=None;owned_launcher=None;failed=False
+            def resolve(value):
+                if isinstance(value,dict) and set(value)=={'$ref'}:
+                    parts=value['$ref'].split('.');current=named[parts.pop(0)]
+                    for part in parts:current=current[int(part)] if isinstance(current,list) else current[part]
+                    return current
+                if isinstance(value,dict):return {k:resolve(v) for k,v in value.items()}
+                if isinstance(value,list):return [resolve(v) for v in value]
+                return value
+            def decoded(raw):
+                text=next((c['text'] for c in raw.get('content',[]) if c.get('type')=='text'),None)
+                try:return json.loads(text) if text is not None else raw
+                except (ValueError,TypeError):return {'text':text}
+            try:
+                for index,call in enumerate(calls):
+                    arguments=resolve(call.get('arguments',{}))
+                    if call['name']=='background_wait_ready' and owned_launcher and arguments.get('owner')==owned:
+                        arguments.setdefault('launcher_pid',owned_launcher)
+                    raw=(await client.call_tool(call['name'],arguments)).model_dump(mode='json',exclude_none=True)
+                    value=decoded(raw);identifier=call.get('id',str(index))
+                    records.append({'id':identifier,'name':call['name'],'result':value,'is_error':raw.get('is_error',False)})
+                    named[identifier]=value
+                    if call['name']=='background_start' and value.get('state')=='launch_requested':
+                        owned=arguments['owner'];owned_launcher=value['launcher_pid']
+                    if call['name']=='background_stop' and not raw.get('is_error'):owned=None
+                    if raw.get('is_error'):failed=True;break
+            finally:
+                if owned:
+                    # Preserve any unfinished native edits in a new checkpoint before
+                    # closing our connection's child job. Never stop a borrowed worker.
+                    from native_client import request
+                    import worker_control
+                    try:
+                        current=worker_control.status(owned)
+                        if current.get('responsive'):
+                            state=request('scene_state',owner=owned)
+                            if 'CQtMovieLayoffProgress' in state['dialogs']:
+                                request('cancel_render',owner=owned)
+                                for _ in range(40):
+                                    if 'CQtMovieLayoffProgress' not in request('scene_state',owner=owned)['dialogs']:break
+                                    time.sleep(.25)
+                            state=request('scene_state',owner=owned)
+                            if any(w.get('modified') for w in state['windows']):
+                                name='Interrupted_'+uuid.uuid4().hex[:12]+'.dmx'
+                                raw=(await client.call_tool('background_save_copy',{'owner':owned,'output_name':name})).model_dump(mode='json',exclude_none=True)
+                                records.append({'id':'emergency_checkpoint','name':'background_save_copy','result':decoded(raw),'is_error':raw.get('is_error',False)})
+                            raw=(await client.call_tool('background_stop',{'owner':owned})).model_dump(mode='json',exclude_none=True)
+                            records.append({'id':'cleanup','name':'background_stop','result':decoded(raw),'is_error':raw.get('is_error',False)})
+                            failed|=raw.get('is_error',False)
+                        elif owned_launcher:
+                            value=worker_control.cancel_pending(owned,owned_launcher)
+                            records.append({'id':'cancel_pending','name':'background_start','result':value,'is_error':False})
+                    except Exception as error:
+                        records.append({'id':'cleanup','is_error':True,'error':str(error)});failed=True
+            result={'calls':records,'is_error':failed}
+        elif args.tool:
+            arguments=json.loads(Path(args.arguments_file).read_text(encoding='utf-8-sig')) if args.arguments_file else {}
+            result=(await client.call_tool(args.tool,arguments)).model_dump(mode='json',exclude_none=True)
+        else:
+            result=(await client.list_tools()).model_dump(mode='json',exclude_none=True)
+    Path(args.output).write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf-8')
+    print(json.dumps({'success':not result.get('is_error',False),'output':args.output}))
+    if result.get('is_error',False):raise SystemExit(1)
+
+asyncio.run(main())

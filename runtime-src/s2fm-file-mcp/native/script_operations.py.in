@@ -1,0 +1,163 @@
+"""Trusted scripts for our own private S2FM Qt plugin; not a security sandbox.
+
+The caller must already be authorized by the worker owner/PID/desktop guard.
+Scripts execute synchronously on the editor's Qt thread; no implicit save,
+engine start, or timeout is provided. Only run code from a trusted agent.
+"""
+import ast
+import builtins
+import faulthandler
+import json
+import math
+import os
+from pathlib import Path
+import uuid
+
+TRACE_ROOT = Path(r'@PROJECT@') / '_mcp_rpc'
+
+MAX_CODE_BYTES = 20000
+MAX_OUTPUT_BYTES = 256 * 1024
+
+# A narrow guard against accidental use of APIs outside the requested workflow.
+# Python introspection can bypass static validation: this is NOT a sandbox.
+_DENIED_NAMES = frozenset({
+    '__import__', 'eval', 'exec', 'compile', 'open', 'input', 'breakpoint',
+    'SendInput', 'keybd_event', 'mouse_event', 'SwitchDesktop', 'SetCursorPos',
+    'QTest', 'QProcess', 'QDesktopServices', 'QClipboard', 'QCursor',
+    'QMouseEvent', 'QKeyEvent', 'QWheelEvent', 'pyautogui', 'subprocess',
+    'socket', 'ctypes', 'os', 'sys',
+})
+_DENIED_ATTRS = frozenset({
+    'SendInput', 'keybd_event', 'mouse_event', 'SwitchDesktop', 'SetCursorPos',
+    'QTest', 'QProcess', 'QDesktopServices', 'QClipboard', 'QCursor',
+    'QMouseEvent', 'QKeyEvent', 'QWheelEvent', 'clipboard', 'desktop',
+    'platformNativeInterface', 'sendEvent', 'postEvent', 'processEvents',
+    'startDetached', 'startProcess', 'executeCommand',
+})
+
+
+def _validate(code):
+    if not isinstance(code, str):
+        raise ValueError('code must be a string')
+    if len(code.encode('utf-8')) > MAX_CODE_BYTES:
+        raise ValueError('code exceeds 20000 UTF-8 bytes')
+    try:
+        tree = ast.parse(code, filename='<s2fm-app-script>', mode='exec')
+    except SyntaxError as error:
+        raise ValueError('App script syntax error at line %s: %s' % (error.lineno, error.msg)) from error
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            raise ValueError('Imports are disabled; use the provided app namespace')
+        if isinstance(node, ast.Name) and node.id in _DENIED_NAMES:
+            raise ValueError('App script uses disallowed name: ' + node.id)
+        if isinstance(node, ast.Attribute) and (node.attr in _DENIED_ATTRS or node.attr.startswith('__')):
+            raise ValueError('App script uses disallowed attribute: ' + node.attr)
+    return tree
+
+
+class _Capture:
+    def __init__(self):
+        self.parts = []
+        self.size = 0
+        self.trace_stream = None
+
+    def print(self, *values, **kwargs):
+        sep = kwargs.pop('sep', ' ')
+        end = kwargs.pop('end', '\n')
+        flush = kwargs.pop('flush', False)
+        if kwargs or not isinstance(sep, str) or not isinstance(end, str) or not isinstance(flush, bool):
+            raise ValueError('print accepts only string sep/end and boolean flush')
+        line = sep.join(str(v) for v in values) + end
+        size = len(line.encode('utf-8'))
+        if self.size + size > MAX_OUTPUT_BYTES:
+            raise ValueError('App script output exceeds 256 KiB')
+        self.parts.append(line)
+        self.size += size
+        if self.trace_stream is not None:
+            self.trace_stream.write(line)
+            self.trace_stream.flush()
+
+    def text(self):
+        return ''.join(self.parts)
+
+
+def execute(code, app, objects):
+    """Execute trusted agent code; return bounded JSON-compatible output.
+
+    `result` defaults to None and may be assigned any JSON-compatible value.
+    Validation is a convenience guard, not a guarantee against malicious code.
+    """
+    from PySide2 import QtCore, QtWidgets
+    import shiboken2
+    tree = _validate(code)
+    output = _Capture()
+    allowed_builtins = {key: value for key, value in vars(builtins).items()
+                        if key not in _DENIED_NAMES}
+    allowed_builtins['print'] = output.print
+    namespace = {'__builtins__': allowed_builtins, 'app': app, 'objects': objects,
+                 'QtCore': QtCore, 'QtWidgets': QtWidgets, 'shiboken2': shiboken2,
+                 'math': math, 'json': json, 'result': None}
+    # Explicit per-worker opt-in: dump a stuck Python stack once; never abort
+    # execution or change the trusted-script/input API guards. No timer by default.
+    read_property = getattr(app, 'property', None)
+    trace_seconds = read_property('codex_script_trace_seconds') if callable(read_property) else None
+    trace_enabled = type(trace_seconds) is int and 5 <= trace_seconds <= 20
+    trace_stream = None
+    trace_path = None
+    trace_armed = False
+    execution_started = False
+    try:
+        if trace_enabled:
+            TRACE_ROOT.mkdir(exist_ok=True)
+            trace_path = TRACE_ROOT / ('appcode_trace_%d_%s.log' % (os.getpid(), uuid.uuid4().hex))
+            trace_stream = trace_path.open('x', encoding='utf-8')
+            faulthandler.dump_traceback_later(trace_seconds, repeat=False, file=trace_stream)
+            trace_armed = True
+            trace_stream.write('trace armed pid=%d seconds=%d\n' % (os.getpid(), trace_seconds))
+            trace_stream.flush()
+            output.trace_stream = trace_stream
+        execution_started = True
+        exec(compile(tree, '<s2fm-app-script>', 'exec'), namespace, namespace)
+    except Exception as error:
+        message = str(error)[:4096]
+        log = output.text()[:4096]
+        suffix = ('; stdout before error: ' + log) if log else ''
+        raise ValueError('App script failed (%s): %s%s' % (type(error).__name__, message, suffix)) from error
+    finally:
+        # A queued native callback may retain this print closure after execute
+        # returns. Detach its tee before closing the per-execution trace file.
+        output.trace_stream = None
+        try:
+            if trace_stream is not None:
+                trace_stream.write('exec finished\n' if execution_started else 'exec not started\n')
+                trace_stream.flush()
+        finally:
+            try:
+                if trace_armed:
+                    faulthandler.cancel_dump_traceback_later()
+                    trace_stream.write('timer canceled\n')
+                    trace_stream.flush()
+            finally:
+                if trace_stream is not None:
+                    try:
+                        trace_stream.write('file closing\n')
+                        trace_stream.flush()
+                    finally:
+                        trace_stream.close()
+    value = {'result': namespace.get('result'), 'stdout': output.text(),
+             'saved': False, 'security_sandbox': False}
+    if trace_path is not None:
+        value['trace_path'] = str(trace_path)
+    try:
+        encoded = json.dumps(value, ensure_ascii=False, allow_nan=False).encode('utf-8')
+    except (TypeError, ValueError, OverflowError, RecursionError) as error:
+        raise ValueError('App script result must be finite, JSON-serializable data: ' + str(error)) from error
+    if len(encoded) > MAX_OUTPUT_BYTES:
+        raise ValueError('App script JSON result and output exceed 256 KiB')
+    return value
+
+
+def dispatch(request, app, objects):
+    if request.get('operation') != 'app_execute_code':
+        raise ValueError('Unsupported app script operation')
+    return execute(request.get('code'), app, objects)

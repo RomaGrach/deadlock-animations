@@ -1,0 +1,106 @@
+"""Decode Source 2 model-space bind skeletons; no glTF coordinate conversion."""
+from pathlib import Path
+import hashlib
+import json
+import math
+import re
+import tempfile
+import uuid
+
+import asset_catalog
+import source2_assets as source
+
+
+def _section(text, field, opening, closing):
+    found = list(re.finditer(r'\b' + re.escape(field) + r'\s*=\s*' + re.escape(opening), text))
+    if len(found) != 1:
+        raise ValueError('Missing or ambiguous model skeleton field: ' + field)
+    start = found[0].end() - 1
+    depth, quoted, escaped = 0, False, False
+    for end in range(start, len(text)):
+        char = text[end]
+        if quoted:
+            if escaped: escaped = False
+            elif char == '\\': escaped = True
+            elif char == '"': quoted = False
+        elif char == '"': quoted = True
+        elif char == opening: depth += 1
+        elif char == closing:
+            depth -= 1
+            if depth == 0: return text[start:end+1]
+    raise ValueError('Unbalanced skeleton section: ' + field)
+
+
+def parse_bindpose(data):
+    body = _section(data, 'm_modelSkeleton', '{', '}')
+    arrays = {}
+    for name in ('m_boneName', 'm_nParent', 'm_bonePosParent', 'm_boneRotParent', 'm_boneScaleParent'):
+        raw = _section(body, name, '[', ']')
+        arrays[name] = json.loads(re.sub(r',\s*([\]}])', r'\1', raw))
+    names, parents = arrays['m_boneName'], arrays['m_nParent']
+    if not 1 <= len(names) <= 2048 or len(set(names)) != len(names):
+        raise ValueError('Invalid or duplicate bind bone names')
+    if any(len(value) != len(names) for value in arrays.values()):
+        raise ValueError('Bind skeleton array length mismatch')
+    rows = {}
+    for index, name in enumerate(names):
+        parent = parents[index]
+        if not isinstance(name, str) or not name or type(parent) is not int or not -1 <= parent < len(names) or parent == index:
+            raise ValueError('Invalid bind bone name or parent')
+        position = arrays['m_bonePosParent'][index]
+        rotation = arrays['m_boneRotParent'][index]
+        scale = arrays['m_boneScaleParent'][index]
+        for values, size in ((position, 3), (rotation, 4)):
+            if not isinstance(values, list) or len(values) != size or any(type(v) not in (int, float) or not math.isfinite(v) for v in values):
+                raise ValueError('Invalid bind transform')
+        if abs(sum(v*v for v in rotation) - 1) > 0.002:
+            raise ValueError('Non-unit bind quaternion')
+        if type(scale) not in (int, float) or not math.isfinite(scale) or not 0 < scale <= 100:
+            raise ValueError('Invalid uniform bind bone scale')
+        rows[name] = {'name': name, 'index': index, 'parent_name': names[parent] if parent >= 0 else None,
+                      'position': position, 'quaternion': rotation, 'scale': scale}
+    for name in names:
+        seen, current = set(), name
+        while current is not None:
+            if current in seen: raise ValueError('Cyclic bind skeleton')
+            seen.add(current)
+            current = rows[current]['parent_name']
+    return {'bones': rows, 'bone_count': len(rows),
+            'max_uniform_scale_deviation': max(abs(row['scale']-1) for row in rows.values()),
+            'coordinate_system': 'Source2 native parent-local',
+            'reference_kind': 'VMDL m_modelSkeleton bind pose'}
+
+
+def load_bindpose(resource):
+    """Return real VMDL bind locals with manifest/CRC provenance and cache key."""
+    if resource.endswith('.vmdl'): resource += '_c'
+    resource = source.validate_resource(resource)
+    metadata = asset_catalog.inspect_model(resource)
+    archive = Path(metadata['provenance']['vpk'])
+    fingerprint = {'resource': resource, 'archive': str(archive), 'size': archive.stat().st_size,
+                   'mtime_ns': archive.stat().st_mtime_ns, 'crc32': metadata['provenance']['crc32'],
+                   'decoder': metadata['decoder'], 'schema': 2}
+    key = hashlib.sha256(json.dumps(fingerprint, sort_keys=True).encode()).hexdigest()
+    cache = Path(__file__).parent / 'cache/bindposes' / (key + '.json')
+    if cache.is_file() and cache.stat().st_size <= 4*1024*1024:
+        try:
+            stored = json.loads(cache.read_text(encoding='utf-8'))
+            if stored['fingerprint'] == fingerprint:
+                return stored['result']
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    with tempfile.TemporaryDirectory(prefix='s2bind_') as directory:
+        model = Path(directory) / 'model.vmdl_c'
+        provenance = source.extract_model(resource, model)
+        result = parse_bindpose('\n'.join(source.block_lines(model, 'DATA')))
+    if archive.stat().st_size != fingerprint['size'] or archive.stat().st_mtime_ns != fingerprint['mtime_ns']:
+        raise ValueError('VPK manifest changed during bind decoding')
+    result['provenance'] = provenance
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    temporary = cache.with_suffix('.'+uuid.uuid4().hex+'.tmp')
+    try:
+        temporary.write_text(json.dumps({'fingerprint': fingerprint, 'result': result}), encoding='utf-8')
+        temporary.replace(cache)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return result

@@ -1,0 +1,14 @@
+{
+  "port": 8792,
+  "ram_reserve_mib": 4096,
+  "commit_reserve_mib": 4096,
+  "vram_reserve_mib": 1536,
+  "max_cpu_percent": 70,
+  "max_parallel_jobs": 3,
+  "lease_seconds": 300,
+  "aging_seconds": 600,
+  "max_backfill_wait_seconds": 600,
+  "idle_exit_seconds": 90,
+  "telemetry_interval_seconds": 3,
+  "max_log_bytes": 4194304
+}

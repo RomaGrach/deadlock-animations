@@ -1,0 +1,1110 @@
+"""Conservative edits to existing SFM graphs; callers own paths and Valve round-trip.
+
+No synthetic SFM classes or runtime claims. Values in animated channels override
+static DAG values, so static edits fail closed if a channel drives the field.
+"""
+from __future__ import annotations
+import math
+import re
+import uuid
+
+
+def blocks(text, kind):
+    pattern = re.compile(r'"' + re.escape(kind) + r'"[ \t]*\n[ \t]*\{')
+    for match in pattern.finditer(text):
+        depth, quoted, escaped, pos = 1, False, False, match.end()
+        while pos < len(text) and depth:
+            c = text[pos]
+            if quoted:
+                if escaped: escaped = False
+                elif c == '\\': escaped = True
+                elif c == '"': quoted = False
+            elif c == '"': quoted = True
+            elif c == '{': depth += 1
+            elif c == '}': depth -= 1
+            pos += 1
+        if depth: raise ValueError('Unbalanced DMX element')
+        yield match.start(), pos, text[match.start():pos]
+
+
+def attr(block, name):
+    # First occurrence is the element's own field for the supported classes.
+    m = re.search(r'"' + re.escape(name) + r'"\s+"[^"\n]+"\s+"([^"\n]*)"', block)
+    return m.group(1) if m else None
+
+
+def one(text, kind, name):
+    matches = [item for item in blocks(text, kind) if attr(item[2], 'name') == name or attr(item[2], 'id') == name]
+    if len(matches) != 1: raise ValueError(f'{kind} {name!r} missing or ambiguous; use exact UUID')
+    return matches[0]
+
+
+def _replace_scalar(block, name, kind, value):
+    pattern = r'("' + re.escape(name) + r'"\s+"' + re.escape(kind) + r'"\s+")[^"\n]*(")'
+    result, count = re.subn(pattern, lambda m: m[1] + value + m[2], block)
+    if count != 1: raise ValueError(f'Missing or ambiguous {name} field')
+    return result
+
+
+def _num(value, low, high, label):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not low <= value <= high:
+        raise ValueError(f'Invalid {label}')
+    return format(value, '.9g')
+
+
+def _vector(value, size, label):
+    if not isinstance(value, (list, tuple)) or len(value) != size: raise ValueError(f'Invalid {label}')
+    parts = [_num(x, -1e7, 1e7, label) for x in value]
+    if size == 4 and abs(sum(float(x)**2 for x in parts) - 1) > 0.001:
+        raise ValueError('Quaternion must be normalized')
+    return ' '.join(parts)
+
+
+def _driven(text, element_id, field):
+    return [attr(c, 'name') for _, _, c in blocks(text, 'DmeChannel')
+            if attr(c, 'toElement') == element_id and attr(c, 'toAttribute') == field]
+
+
+def _transform(text, object_block):
+    # Restrict lookup to this object's header; nested DAGs also have transforms.
+    shape_at = object_block.find('\"shape\"')
+    if shape_at < 0: raise ValueError('Object has no shape field')
+    ref = attr(object_block[:shape_at], 'transform')
+    if ref:
+        found = [(a,b,x) for a,b,x in blocks(text,'DmeTransform') if attr(x,'id') == ref]
+    else:
+        local = list(blocks(object_block[:shape_at], 'DmeTransform'))
+        found = local
+    if len(found) != 1: raise ValueError('Missing or ambiguous transform')
+    return found[0], bool(ref)
+
+
+def set_object(text, name, position=None, quaternion=None, visible=None, scale=None, kind='DmeGameModel'):
+    """Edit static fields on an existing uniquely named model or camera.
+
+    Animated transforms are intentionally refused: edit their actual channels.
+    Model scaling is refused because inspected models have no scale field.
+    """
+    if kind not in ('DmeGameModel', 'DmeCamera'): raise ValueError('Unsupported object type')
+    if scale is not None: raise ValueError('Scale schema is not verified for these SFM objects')
+    if all(x is None for x in (position, quaternion, visible)): raise ValueError('No edit specified')
+    a, b, obj = one(text, kind, name)
+    edits = []
+    if position is not None or quaternion is not None:
+        (ta,tb,trans), external = _transform(text, obj)
+        tid = attr(trans, 'id')
+        for field, typ, val in [('position','vector3',position),('orientation','quaternion',quaternion)]:
+            if val is None: continue
+            driven = _driven(text, tid, field)
+            if driven: raise ValueError(f'{field} is animated by channel(s): {driven}; edit keys instead')
+            trans = _replace_scalar(trans, field, typ, _vector(val, 3 if field == 'position' else 4, field))
+        if external: edits.append((ta,tb,trans))
+        else: obj = obj[:ta] + trans + obj[tb:]
+    if visible is not None:
+        if not isinstance(visible, bool): raise ValueError('visible must be bool')
+        if _driven(text, attr(obj,'id'), 'visible'): raise ValueError('Visibility is animated')
+        # Replace only the object's own prefix, avoiding nested DAG visibility.
+        first_child = obj.find('"children"')
+        if first_child < 0: raise ValueError('Object children missing')
+        obj = _replace_scalar(obj[:first_child], 'visible', 'bool', '1' if visible else '0') + obj[first_child:]
+    edits.append((a,b,obj))
+    for start,end,replacement in sorted(edits, reverse=True): text = text[:start] + replacement + text[end:]
+    return text, {'name':name, 'kind':kind, 'static_only':True}
+
+
+def set_camera(text, name, position=None, quaternion=None, fov=None):
+    if position is None and quaternion is None and fov is None: raise ValueError('No edit specified')
+    if position is not None or quaternion is not None:
+        text, _ = set_object(text, name, position, quaternion, kind='DmeCamera')
+    if fov is not None:
+        a,b,obj = one(text,'DmeCamera',name)
+        if _driven(text, attr(obj,'id'), 'fieldOfView'): raise ValueError('FOV is animated; edit its channel')
+        obj = _replace_scalar(obj,'fieldOfView','float',_num(fov,5,150,'FOV'))
+        text = text[:a] + obj + text[b:]
+    return text, {'camera':name, 'static_only':True}
+
+
+def set_shot_timing(text, shot, start=None, duration=None, offset=None):
+    """Change only this film clip's own timeframe; nested clips/keys remain intact."""
+    if all(v is None for v in (start,duration,offset)): raise ValueError('No edit specified')
+    a,b,clip = one(text,'DmeFilmClip',shot)
+    frames = list(blocks(clip,'DmeTimeFrame'))
+    if not frames: raise ValueError('Film clip has no timeframe')
+    ta,tb,frame = frames[0]
+    for name,value in [('start',start),('duration',duration),('offset',offset)]:
+        if value is not None:
+            frame = _replace_scalar(frame,name,'time',_num(value,0.0001 if name == 'duration' else -86400,86400,name))
+    clip = clip[:ta] + frame + clip[tb:]
+    return text[:a] + clip + text[b:], {'shot':shot,'channel_keys_unchanged':True,'nested_clip_timing_unchanged':True}
+
+
+def clone_template(text):
+    """Copy a complete real SFM session with independent element IDs."""
+    if not text.lstrip('\ufeff').startswith('<!-- dmx encoding keyvalues2') or 'format sfm_session ' not in text[:140]:
+        raise ValueError('Expected an SFM session in keyvalues2')
+    clips = [attr(x,'name') for _,_,x in blocks(text,'DmeFilmClip')]
+    if len(clips) < 2: raise ValueError('Template must include a session and at least one shot')
+    nodes=graph_index(text)
+    refs=set(re.findall(r'"element"\s+"([^"\n]+)"',text))
+    missing=refs-set(nodes)
+    if missing: raise ValueError('Template has unresolved references: '+str(sorted(missing)[:5]))
+    mapping={old:str(uuid.uuid4()) for old in nodes}
+    result=re.sub(r'"([0-9a-fA-F-]{36})"',lambda m:'"'+mapping.get(m[1],m[1])+'"',text)
+    return result, {'template_shots':clips[1:], 'graph_preserved':True, 'independent_ids':len(mapping)}
+
+
+def copy_animation(text, source_text, channel_names):
+    """Copy complete inline logs between explicitly named matching existing channels.
+
+    The target graph/links and the source key times (including preroll) remain intact.
+    Source and target must have identical channel name, output attribute and log type.
+    """
+    if not isinstance(channel_names,list) or not channel_names or len(set(channel_names)) != len(channel_names) or len(channel_names)>2048:
+        raise ValueError('Provide distinct channel names')
+    replacements=[]
+    for name in channel_names:
+        a,b,dest=one(text,'DmeChannel',name); _,_,src=one(source_text,'DmeChannel',name)
+        if any(attr(src,k)!=attr(dest,k) for k in ('toAttribute','fromAttribute','toIndex','fromIndex')):
+            raise ValueError(f'Channel binding mismatch: {name}')
+        log_re=re.compile(r'"log"\s+"(Dme(?:Vector3|Quaternion)Log)"\s*\n\s*\{')
+        sm=log_re.search(src); dm=log_re.search(dest)
+        if not sm or not dm or sm[1]!=dm[1]: raise ValueError(f'Unsupported or mismatched log: {name}')
+        sl=list(blocks(src,sm[1])); dl=list(blocks(dest,dm[1]))
+        if len(sl)!=1 or len(dl)!=1: raise ValueError('Expected exactly one inline log')
+        log=sl[0][2]
+        if re.search(r'"element"\s+"[^"\s][^"]*"',log): raise ValueError('Log has unsupported external references')
+        ids=re.findall(r'"id"\s+"elementid"\s+"([^"]+)"',log)
+        if len(ids)!=len(set(ids)): raise ValueError('Duplicate source log IDs')
+        for old in ids: log=log.replace('"'+old+'"','"'+str(uuid.uuid4())+'"')
+        dest=dest[:dl[0][0]]+log+dest[dl[0][1]:]
+        replacements.append((a,b,dest))
+    for a,b,dest in sorted(replacements,reverse=True): text=text[:a]+dest+text[b:]
+    return text, {'channels':channel_names,'source_raw_times_preserved':True,'target_bindings_preserved':True}
+
+
+def translate_object(text, name, delta):
+    """Move a named model in world space while preserving every root-position key time.
+
+    Restricted to one uncompressed vector3 position channel and one log layer;
+    refuses other animation shapes rather than silently losing motion.
+    """
+    displacement = [float(x) for x in _vector(delta,3,'delta').split()]
+    _,_,obj=one(text,'DmeGameModel',name)
+    (_,_,trans),_= _transform(text,obj)
+    tid=attr(trans,'id')
+    driven=[(a,b,c) for a,b,c in blocks(text,'DmeChannel') if attr(c,'toElement')==tid and attr(c,'toAttribute')=='position']
+    if not driven:
+        old = [float(x) for x in (attr(trans,'position') or '').split()]
+        if len(old)!=3: raise ValueError('Invalid transform position')
+        changed,info=set_object(text,name,position=[x+y for x,y in zip(old,displacement)])
+        return changed, {'name':name,'delta':displacement,'position_channels':0,'key_times_preserved':True}
+    if len(driven)!=1: raise ValueError('Expected exactly one root position channel')
+    a,b,channel=driven[0]
+    if attr(channel,'fromAttribute')!='valuePosition': raise ValueError('Unsupported root channel binding')
+    logs=list(blocks(channel,'DmeVector3Log')); layers=list(blocks(channel,'DmeVector3LogLayer'))
+    if len(logs)!=1 or len(layers)!=1: raise ValueError('Expected one vector log and layer')
+    if re.search(r'"compressed"\s+"binary"\s*"\s*[^\s"]',channel,re.S): raise ValueError('Compressed logs cannot be translated')
+    values=re.search(r'("values"\s+"vector3_array"\s*\[)(.*?)(\])',channel,re.S)
+    times=re.search(r'"times"\s+"time_array"\s*\[(.*?)\]',channel,re.S)
+    if not values or not times: raise ValueError('Missing channel keys')
+    encoded=re.findall(r'"([^"\n]+)"',values[2]); t=re.findall(r'"([^"\n]+)"',times[1])
+    if not encoded or len(encoded)!=len(t): raise ValueError('Invalid channel key count')
+    def move(v):
+        try: p=[float(x) for x in v.split()]
+        except ValueError: raise ValueError('Invalid position vector')
+        if len(p)!=3: raise ValueError('Invalid position vector')
+        return _vector([x+y for x,y in zip(p,displacement)],3,'translated position')
+    newvalues='\n'+',\n'.join('"'+move(v)+'"' for v in encoded)+'\n'
+    channel=channel[:values.start(2)]+newvalues+channel[values.end(2):]
+    default=attr(channel,'defaultvalue')
+    if default is not None: channel=_replace_scalar(channel,'defaultvalue','vector3',move(default))
+    text=text[:a]+channel+text[b:]
+    control_id=attr(channel,'fromElement')
+    controls=[(a,b,c) for a,b,c in blocks(text,'DmeTransformControl') if attr(c,'id')==control_id]
+    if len(controls)!=1: raise ValueError('Expected one linked root transform control')
+    a,b,control=controls[0]
+    control=_replace_scalar(control,'valuePosition','vector3',move(attr(control,'valuePosition') or ''))
+    text=text[:a]+control+text[b:]
+    _,_,obj=one(text,'DmeGameModel',name)
+    (a,b,trans),external=_transform(text,obj)
+    trans=_replace_scalar(trans,'position','vector3',move(attr(trans,'position') or ''))
+    if external: text=text[:a]+trans+text[b:]
+    else:
+        oa,ob,obj=one(text,'DmeGameModel',name)
+        text=text[:oa]+obj[:a]+trans+obj[b:]+text[ob:]
+    return text, {'name':name,'delta':displacement,'position_channels':1,'keys':len(encoded),'key_times_preserved':True}
+
+
+def graph_index(text):
+    """Index actual inline/standalone DMX elements and their exact spans by ID."""
+    token=re.compile(r'"(?:\\.|[^"\\])*"|[{}]',re.S)
+    stack=[]; last=None; nodes={}
+    for m in token.finditer(text):
+        value=m.group()
+        if value=='{':
+            if last is None or not re.fullmatch(r'"Dm[A-Za-z0-9_]+"',last.group()):
+                raise ValueError('Unexpected DMX element opening')
+            stack.append((last.group()[1:-1],last.start(),m.end()))
+        elif value=='}':
+            if not stack: raise ValueError('Unbalanced DMX')
+            kind,start,head=stack.pop()
+            # id must precede any nested element in serialized Valve files.
+            idmatch=re.match(r'\s*"id"\s+"elementid"\s+"([^"]+)"',text[head:m.start()])
+            if not idmatch: raise ValueError(f'{kind} has no leading element ID')
+            identifier=idmatch[1]
+            if identifier in nodes: raise ValueError('Duplicate element ID: '+identifier)
+            end=m.end()
+            prefix=text[head:min(end,head+1024)]
+            namematch=re.match(r'\s*"id"\s+"elementid"\s+"[^"]+"\s*"name"\s+"string"\s+"([^"\n]*)"',prefix)
+            nodes[identifier]={'id':identifier,'type':kind,'name':namematch[1] if namematch else None,'start':start,'end':end}
+        last=m
+    if stack: raise ValueError('Unbalanced DMX')
+    return nodes
+
+
+def inspect_element(text, identifier):
+    nodes=graph_index(text)
+    node=nodes.get(identifier)
+    if node is None: raise ValueError('Unknown element ID')
+    body=text[node['start']:node['end']]
+    refs=re.findall(r'"element"\s+"([^"\n]*)"',body)
+    return {'id':identifier,'type':node['type'],'name':node['name'],
+            'serialized':body,'references':refs,'unresolved_references':sorted(set(r for r in refs if r and r not in nodes))}
+
+
+def _clone_closure(text, root_id, nodes=None):
+    nodes=nodes or graph_index(text)
+    if root_id not in nodes: raise ValueError('Unknown root ID')
+    root=nodes[root_id]; selected=[root]; seen=set(); pending=[root_id]
+    while pending:
+        identifier=pending.pop()
+        if identifier in seen: continue
+        seen.add(identifier)
+        node=nodes.get(identifier)
+        if node is None: raise ValueError('Unresolved external graph reference: '+identifier)
+        if not any(x['start']<=node['start'] and node['end']<=x['end'] for x in selected):
+            selected=[x for x in selected if not (node['start']<=x['start'] and x['end']<=node['end'])]
+            selected.append(node)
+        body=text[node['start']:node['end']]
+        # Discover all references in this element, including inline descendants.
+        for ref in re.findall(r'"element"\s+"([^"\n]*)"',body):
+            if ref and ref not in seen: pending.append(ref)
+    # A closure reaching an ancestor of the root cannot be inserted safely.
+    if not any(x['id']==root_id for x in selected): raise ValueError('Clone closure reaches an enclosing element')
+    local_ids=set()
+    for node in selected:
+        local_ids.update(re.findall(r'"id"\s+"elementid"\s+"([^"]+)"',text[node['start']:node['end']]))
+    mapping={old:str(uuid.uuid4()) for old in local_ids}
+    def rewrite(body):
+        return re.sub(r'"([0-9a-fA-F-]{36})"',lambda m:'"'+mapping.get(m[1],m[1])+'"',body)
+    return rewrite(text[root['start']:root['end']]), [rewrite(text[n['start']:n['end']]) for n in selected if n['id']!=root_id],mapping
+
+
+def _duplicate_shot_unextended(text, shot, new_name, start=None):
+    """Duplicate a real shot and all referenced elements, retaining independent IDs."""
+    if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{0,47}',new_name): raise ValueError('Invalid shot name')
+    if any(attr(b,'name')==new_name for _,_,b in blocks(text,'DmeFilmClip')): raise ValueError('Shot name exists')
+    a,b,original=one(text,'DmeFilmClip',shot)
+    root=attr(original,'id')
+    clone,other,mapping=_clone_closure(text,root)
+    # Name is the first scalar field on this element, avoiding child names.
+    head=clone.find('"timeFrame"')
+    if head<0: raise ValueError('Shot timeframe missing')
+    clone=_replace_scalar(clone[:head],'name','string',new_name)+clone[head:]
+    if start is not None:
+        f=list(blocks(clone,'DmeTimeFrame'))
+        if not f: raise ValueError('Shot timeframe missing')
+        fa,fb,frame=f[0]
+        frame=_replace_scalar(frame,'start','time',_num(start,-86400,86400,'start'))
+        clone=clone[:fa]+frame+clone[fb:]
+    # Shot is inline in the existing track children array. Insert a sibling.
+    tail=text[b:]
+    if not re.match(r'\s*[\],]',tail): raise ValueError('Shot is not inline in a track array')
+    text=text[:b]+',\n'+clone+tail+'\n'+'\n'.join(other)+'\n'
+    return text, {'shot':new_name,'source_shot':shot,'new_ids':len(mapping),'independent_referenced_elements':len(other)}
+
+
+
+def set_element_attr(text, identifier, name, value):
+    """Change an existing direct scalar using its stored DMX type and checked refs."""
+    if name in ('id',) or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*',name): raise ValueError('Invalid or protected attribute')
+    nodes=graph_index(text); node=nodes.get(identifier)
+    if not node: raise ValueError('Unknown element ID')
+    body=text[node['start']:node['end']]
+    pattern=re.compile(r'"'+re.escape(name)+r'"\s+"([A-Za-z0-9_]+)"\s+"([^"\n]*)"')
+    matches=[]
+    for m in pattern.finditer(body):
+        absolute=node['start']+m.start()
+        if not any(n['id']!=identifier and node['start']<n['start']<=absolute<n['end']<=node['end'] for n in nodes.values()): matches.append(m)
+    if len(matches)!=1: raise ValueError('Expected one existing direct scalar attribute')
+    m=matches[0]; typ=m[1]
+    if typ=='element':
+        if not isinstance(value,str) or (value and value not in nodes): raise ValueError('Reference must target an existing ID or be empty')
+        rendered=value
+    elif typ=='bool':
+        if not isinstance(value,bool): raise ValueError('Expected bool')
+        rendered='1' if value else '0'
+    elif typ in ('int','uint64'):
+        if isinstance(value,bool) or not isinstance(value,int): raise ValueError('Expected integer')
+        if typ=='uint64' and not 0<=value<2**64: raise ValueError('Out of range')
+        rendered=str(value)
+    elif typ in ('float','time'):
+        rendered=_num(value,-1e7,1e7,name)
+    elif typ in ('vector3','quaternion'):
+        rendered=_vector(value,3 if typ=='vector3' else 4,name)
+    elif typ=='string':
+        if not isinstance(value,str) or re.search(r'["\\\r\n]',value): raise ValueError('Unsupported string')
+        rendered=value
+    else: raise ValueError('Unsupported scalar type: '+typ)
+    body=body[:m.start(2)]+rendered+body[m.end(2):]
+    return text[:node['start']]+body+text[node['end']:], {'id':identifier,'attribute':name,'type':typ,'reference_checked':typ=='element'}
+
+
+def clone_element(text, identifier):
+    root,external,mapping=_clone_closure(text,identifier)
+    return text+'\n'+root+'\n'+'\n'.join(external)+'\n', {'source_id':identifier,'new_id':mapping[identifier], 'new_ids':len(mapping),'attached':False}
+
+
+def delete_unreferenced_element(text, identifier):
+    """Delete an unreferenced standalone element; never leave dangling links."""
+    nodes=graph_index(text); node=nodes.get(identifier)
+    if not node: raise ValueError('Unknown element ID')
+    if any(n['id']!=identifier and n['start']<node['start'] and node['end']<n['end'] for n in nodes.values()):
+        raise ValueError('Cannot delete an inline element; detach it using its parent graph first')
+    subtree=text[node['start']:node['end']]
+    removed=set(re.findall(r'"id"\s+"elementid"\s+"([^"]+)"',subtree))
+    outside=text[:node['start']]+text[node['end']:]
+    incoming=set(re.findall(r'"element"\s+"([^"\n]+)"',outside)) & removed
+    if incoming: raise ValueError('Cannot delete referenced element(s): '+str(sorted(incoming)[:5]))
+    return outside, {'deleted_id':identifier,'deleted_elements':len(removed),'references_checked':True}
+
+
+def add_element_refs(text, identifier, array_name, target_ids):
+    if not isinstance(target_ids,list) or not target_ids or len(target_ids)!=len(set(target_ids)):
+        raise ValueError('Provide distinct target IDs')
+    if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*',array_name): raise ValueError('Invalid attribute')
+    nodes=graph_index(text); node=nodes.get(identifier)
+    if not node or any(x not in nodes for x in target_ids): raise ValueError('Unknown element ID')
+    body=text[node['start']:node['end']]
+    pattern=re.compile(r'"'+re.escape(array_name)+r'"\s+"element_array"\s*\[')
+    matches=[m for m in pattern.finditer(body) if not any(n['id']!=identifier and node['start']<n['start']<=node['start']+m.start()<n['end']<=node['end'] for n in nodes.values())]
+    if len(matches)!=1: raise ValueError('Expected one direct element_array')
+    opening=matches[0].end()-1; depth=1; end=None
+    for token in re.finditer(r'"(?:\\.|[^"\\])*"|[\[\]]',body[opening+1:],re.S):
+        if token.group()=='[': depth+=1
+        elif token.group()==']':
+            depth-=1
+            if not depth: end=opening+1+token.start();break
+    if end is None: raise ValueError('Unbalanced array')
+    content=body[opening+1:end]
+    existing=set(re.findall(r'"element"\s+"([^"\n]+)"',content))
+    if existing.intersection(target_ids): raise ValueError('Reference already present')
+    addition=(',\n' if content.strip() else '\n')+',\n'.join('"element" "'+x+'"' for x in target_ids)+'\n'
+    body=body[:end]+addition+body[end:]
+    return text[:node['start']]+body+text[node['end']:], {'id':identifier,'attribute':array_name,'added':len(target_ids),'class_compatibility_checked':False}
+
+
+def duplicate_object(text, shot, name, new_name, delta=None):
+    """Duplicate a model, animation-set graph and channels into one existing shot."""
+    if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{0,47}',new_name): raise ValueError('Invalid new model name')
+    if any(attr(b,'name')==new_name for _,_,b in blocks(text,'DmeGameModel')): raise ValueError('Model name exists')
+    _,_,source=one(text,'DmeGameModel',name); mid=attr(source,'id')
+    _,_,shotbody=one(text,'DmeFilmClip',shot)
+    scenes=[b for _,_,b in blocks(shotbody,'DmeDag') if attr(b,'name')=='scene']
+    clips=[b for _,_,b in blocks(shotbody,'DmeChannelsClip')]
+    sets=[b for _,_,b in blocks(text,'DmeAnimationSet') if attr(b,'gameModel')==mid]
+    if len(scenes)!=1 or not clips or len(sets)!=1: raise ValueError('Expected one scene DAG, at least one channel clip and matching animation set')
+    aset=sets[0]; aid=attr(aset,'id'); scene_id=attr(scenes[0],'id'); shot_id=attr(shotbody,'id')
+    # The source animation set must belong to the requested shot.
+    if aid not in re.findall(r'"element"\s+"([^"\n]+)"',shotbody) and aset not in shotbody:
+        raise ValueError('Animation set does not belong to requested shot')
+    root,external,mapping=_clone_closure(text,aid)
+    if mid not in mapping: raise ValueError('Animation set does not own its model')
+    part=root+'\n'+'\n'.join(external)+'\n'; cloned=graph_index(part)
+    modelid=mapping[mid]; setid=mapping[aid]
+    channels=[n for n in cloned.values() if n['type']=='DmeChannel']
+    if not channels: raise ValueError('Animation set has no clonable channels')
+    # Only use channels belonging to this shot's clip, avoiding accidental cross-shot imports.
+    old_channels=[old for old,new in mapping.items() if new in {n['id'] for n in channels}]
+    matching_clips=[c for c in clips if set(old_channels).issubset(set(re.findall(r'"element"\s+"([^"\n]+)"',c)))]
+    if len(matching_clips)!=1: raise ValueError('Expected exactly one shot clip containing all model animation channels')
+    clip_id=attr(matching_clips[0],'id')
+    edits=[]
+    for node in cloned.values():
+        if node['id']==modelid or node['id']==setid or node['type']=='DmeChannel':
+            body=part[node['start']:node['end']]
+            nm=re.search(r'"name"\s+"string"\s+"([^"\n]*)"',body[:500])
+            if not nm: raise ValueError('Expected named model, animation set and channels')
+            replacement=new_name if node['id'] in (modelid,setid) else new_name+'__'+nm[1]
+            edits.append((node['start']+nm.start(1),node['start']+nm.end(1),replacement))
+    for a,b,replacement in sorted(edits,reverse=True): part=part[:a]+replacement+part[b:]
+    text=text+'\n'+part
+    text,_=add_element_refs(text,scene_id,'children',[modelid])
+    text,_=add_element_refs(text,shot_id,'animationSets',[setid])
+    text,_=add_element_refs(text,clip_id,'channels',[n['id'] for n in channels])
+    if delta is not None: text,_=translate_object(text,new_name,delta)
+    return text, {'source':name,'name':new_name,'shot':shot,'model_id':modelid,'animation_set_id':setid,'channel_count':len(channels),'new_ids':len(mapping),'attached':True}
+
+
+def remove_element_refs(text, identifier, array_name, target_ids):
+    if not isinstance(target_ids,list) or not target_ids or len(target_ids)!=len(set(target_ids)): raise ValueError('Provide distinct target IDs')
+    if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*',array_name): raise ValueError('Invalid attribute')
+    nodes=graph_index(text);node=nodes.get(identifier)
+    if not node: raise ValueError('Unknown element ID')
+    body=text[node['start']:node['end']];pattern=re.compile(r'"'+re.escape(array_name)+r'"\s+"element_array"\s*\[')
+    matches=[m for m in pattern.finditer(body) if not any(n['id']!=identifier and node['start']<n['start']<=node['start']+m.start()<n['end']<=node['end'] for n in nodes.values())]
+    if len(matches)!=1: raise ValueError('Expected one direct element_array')
+    opening=matches[0].end()-1;depth=1;end=None
+    for token in re.finditer(r'"(?:\\.|[^"\\])*"|[\[\]]',body[opening+1:],re.S):
+        if token.group()=='[':depth+=1
+        elif token.group()==']':
+            depth-=1
+            if not depth:end=opening+1+token.start();break
+    if end is None:raise ValueError('Unbalanced array')
+    wanted=set(target_ids); candidates=[]
+    for m in re.finditer(r'"element"\s+"([^"\n]+)"',body[opening+1:end]):
+        a=opening+1+m.start();b=opening+1+m.end();absolute=node['start']+a
+        if m[1] in wanted and not any(n['id']!=identifier and node['start']<n['start']<=absolute<n['end']<=node['end'] for n in nodes.values()):
+            candidates.append((a,b,m[1]))
+    if set(c[2] for c in candidates)!=wanted or len(candidates)!=len(wanted): raise ValueError('Expected exactly one direct array reference for each target')
+    for a,b,_ in sorted(candidates,reverse=True):
+        # Remove the comma on the right when present, otherwise on the left.
+        right=b
+        while right<end and body[right].isspace():right+=1
+        if right<end and body[right]==',': b=right+1
+        else:
+            left=a-1
+            while left>opening and body[left].isspace():left-=1
+            if left>opening and body[left]==',':a=left
+        body=body[:a]+body[b:];end-=b-a
+    return text[:node['start']]+body+text[node['end']:], {'id':identifier,'attribute':array_name,'removed':len(target_ids)}
+
+
+def delete_object(text, shot, name):
+    """Detach one model and its animation set, collecting only unshared elements."""
+    _,_,model=one(text,'DmeGameModel',name);mid=attr(model,'id')
+    _,_,shotbody=one(text,'DmeFilmClip',shot);sid=attr(shotbody,'id')
+    clips=[b for _,_,b in blocks(shotbody,'DmeChannelsClip')]
+    sets=[b for _,_,b in blocks(text,'DmeAnimationSet') if attr(b,'gameModel')==mid]
+    scenes=[b for _,_,b in blocks(shotbody,'DmeDag') if attr(b,'name')=='scene']
+    if not clips or len(sets)!=1 or len(scenes)!=1: raise ValueError('Expected one scene, animation set and at least one clip')
+    aset=sets[0];aid=attr(aset,'id')
+    # Valve may serialize the animation set inline in the shot array. Move it
+    # to standalone form first, retaining its ID and all internal links.
+    layout=graph_index(text); an=layout[aid]; sn=layout[sid]
+    if sn['start'] < an['start'] and an['end'] < sn['end']:
+        prefix=text[sn['start']:an['start']]
+        opening=re.search(r'"animationSets"\s+"element_array"\s*\[',prefix)
+        if not opening or prefix[opening.end():].strip().strip(','):
+            raise ValueError('Unsupported inline animation-set placement')
+        text=text[:an['start']]+'"element" "'+aid+'"'+text[an['end']:]+'\n'+aset+'\n'
+    _,_,mapping=_clone_closure(text,aid)
+    if mid not in mapping: raise ValueError('Model not in animation set graph')
+    nodes=graph_index(text)
+    channels=[x for x in mapping if nodes[x]['type']=='DmeChannel']
+    matching_clips=[c for c in clips if set(channels).issubset(set(re.findall(r'"element"\s+"([^"\n]+)"',c)))]
+    if not channels or len(matching_clips)!=1: raise ValueError('Expected exactly one shot clip containing all model animation channels')
+    clipid=attr(matching_clips[0],'id')
+    # Locate the direct DAG children array containing the model reference.
+    owners=[]
+    for _,_,dag in blocks(scenes[0],'DmeDag'):
+        dagid=attr(dag,'id')
+        if not dagid or not re.search(r'"element"\s+"'+re.escape(mid)+r'"',dag): continue
+        try:
+            _,report=remove_element_refs(text,dagid,'children',[mid]);owners.append(dagid)
+        except ValueError: pass
+    if len(owners)!=1: raise ValueError('Expected one scene DAG directly referencing model')
+    text,_=remove_element_refs(text,owners[0],'children',[mid])
+    text,_=remove_element_refs(text,sid,'animationSets',[aid])
+    text,_=remove_element_refs(text,clipid,'channels',channels)
+    # Delete only top-level owned blocks whose IDs have no incoming references
+    # from blocks kept outside the removal set; repeat to preserve dependencies.
+    nodes=graph_index(text);owned=set(mapping)
+    candidates=[]
+    for node in nodes.values():
+        if node['id'] not in owned: continue
+        if any(other['id']!=node['id'] and other['start']<node['start'] and node['end']<other['end'] for other in nodes.values()): continue
+        ids=set(re.findall(r'"id"\s+"elementid"\s+"([^"\n]+)"',text[node['start']:node['end']]))
+        if ids<=owned: candidates.append((node,ids))
+    while candidates:
+        spans=sorted((n['start'],n['end']) for n,_ in candidates)
+        pieces=[];cursor=0
+        for a,b in spans:pieces.append(text[cursor:a]);cursor=b
+        pieces.append(text[cursor:]);outside=''.join(pieces)
+        incoming=set(re.findall(r'"element"\s+"([^"\n]+)"',outside))
+        keep=[(n,ids) for n,ids in candidates if ids.isdisjoint(incoming)]
+        if len(keep)==len(candidates):break
+        candidates=keep
+    removed=0
+    for node,subtreeids in sorted(candidates,key=lambda pair:pair[0]['start'],reverse=True):
+        text=text[:node['start']]+text[node['end']:];removed+=len(subtreeids)
+    remaining=graph_index(text);refs=set(re.findall(r'"element"\s+"([^"\n]+)"',text))
+    if refs-set(remaining): raise ValueError('Deletion would leave dangling references')
+    return text, {'deleted':name,'shot':shot,'detached_channels':len(channels),'garbage_collected_elements':removed,'shared_elements_preserved':len(owned & set(remaining))}
+
+
+def create_empty_scene(text, shot):
+    """Make an independent one-shot template without models, preserving its map and camera.
+
+    Only single-shot templates with one channel clip are supported; this does
+    not invent a map, a camera, SFM schemas, or a new blank timeline.
+    """
+    clips=list(blocks(text,'DmeFilmClip'))
+    if len(clips)!=2 or attr(clips[1][2],'name')!=shot:
+        raise ValueError('An existing single-shot template is required')
+    shotbody=clips[1][2]
+    sets=[b for _,_,b in blocks(text,'DmeAnimationSet')]
+    shotrefs=set(re.findall(r'"element"\s+"([^"\n]+)"',shotbody))
+    model_ids=[]
+    for aset in sets:
+        if attr(aset,'id') in shotrefs or aset in shotbody:
+            mid=attr(aset,'gameModel')
+            if mid: model_ids.append(mid)
+    if len(model_ids)!=len(set(model_ids)): raise ValueError('Shared animation sets are unsupported')
+    models=[b for _,_,b in blocks(text,'DmeGameModel')]
+    byid={attr(b,'id'):attr(b,'name') for b in models}
+    if any(mid not in byid or not byid[mid] for mid in model_ids): raise ValueError('Animation set model missing')
+    if set(byid)!=set(model_ids): raise ValueError('Unassociated models prevent safe empty template')
+    # We cannot currently garbage-collect independent light/particle graphs.
+    # Refuse instead of claiming the result is empty while they remain.
+    residual=[kind for kind in ('DmeGamePointLight','DmeGameSpotLight','DmeGameParticleSystem') if next(blocks(text,kind),None)]
+    if residual: raise ValueError('Empty template cannot safely remove existing effects or lights: '+', '.join(residual))
+    removed=[]
+    for mid in model_ids:
+        text, report=delete_object(text,shot,byid[mid]);removed.append(report)
+    text,info=clone_template(text)
+    return text, {'shot':shot,'removed_models':[r['deleted'] for r in removed], 'camera_and_map_preserved':True,'independent_ids':info['independent_ids']}
+
+
+def set_camera_keyframes(text, camera, field, raw_times, values, shot=None):
+    """Replace keys on an existing camera channel; times are raw SFM log times."""
+    if field not in ('position','orientation','fieldOfView'): raise ValueError('Unsupported camera animation field')
+    if not isinstance(raw_times,list) or not isinstance(values,list) or not raw_times or len(raw_times)!=len(values) or len(raw_times)>4096:
+        raise ValueError('Invalid key arrays')
+    for t in raw_times: _num(t,-86400,86400,'raw time')
+    if any(a>=b for a,b in zip(raw_times,raw_times[1:])): raise ValueError('Raw times must strictly increase')
+    _,_,cam=one(text,'DmeCamera',camera)
+    if shot is not None and attr(cam,'id') not in {item['id'] for item in list_shot_cameras(text,shot)['cameras']}:
+        raise ValueError('Camera does not belong to the selected shot')
+    if field=='fieldOfView':
+        edited,report=_set_float_property(text,attr(cam,'id'),'fieldOfView',values,raw_times)
+        return edited, {'camera':camera,'field':field,'keys':len(values),'times':'raw DMX time',**report}
+    (_,_,transform),_=_transform(text,cam);identifier=attr(transform,'id')
+    kind='vector3' if field=='position' else 'quaternion'
+    array=[_vector(v,3 if field=='position' else 4,field) for v in values]
+    channels=[(a,b,c) for a,b,c in blocks(text,'DmeChannel') if attr(c,'toElement')==identifier and attr(c,'toAttribute')==field]
+    if len(channels)!=1: raise ValueError('Camera field requires exactly one existing animation channel; channel creation is unverified')
+    a,b,channel=channels[0]
+    if attr(channel,'mode')!='3': raise ValueError('Expected editable mode=3 camera channel')
+    if re.search(r'"compressed"\s+"binary"\s*"\s*[^\s"]',channel,re.S): raise ValueError('Compressed logs are unsupported')
+    if len(list(blocks(channel,'Dme'+('Vector3' if kind=='vector3' else 'Quaternion' if kind=='quaternion' else 'Float')+'LogLayer')))!=1:
+        raise ValueError('Expected exactly one animation log layer')
+    times=re.search(r'"times"\s+"time_array"\s*\[(.*?)\]',channel,re.S)
+    vals=re.search(r'"values"\s+"'+kind+r'_array"\s*\[(.*?)\]',channel,re.S)
+    if not times or not vals: raise ValueError('Unsupported animation log')
+    curves=re.search(r'"curvetypes"\s+"int_array"\s*\[(.*?)\]',channel,re.S)
+    old_times=re.findall(r'"([^"\n]+)"',times[1])
+    if curves and re.findall(r'"([^"\n]+)"',curves[1]) and len(old_times)!=len(raw_times):
+        raise ValueError('Cannot change key count without discarding curve types')
+    edits=[(times.start(1),times.end(1),'\n'+',\n'.join('"'+format(t,'.6f')+'"' for t in raw_times)+'\n'),
+           (vals.start(1),vals.end(1),'\n'+',\n'.join('"'+v+'"' for v in array)+'\n')]
+    for i,j,value in sorted(edits,reverse=True): channel=channel[:i]+value+channel[j:]
+    return text[:a]+channel+text[b:], {'camera':camera,'field':field,'channel':attr(channel,'name'),'keys':len(values),'times':'raw DMX time'}
+
+
+def _by_id(text, identifier):
+    pattern=re.compile(r'"(Dm[A-Za-z0-9_]+)"\s*\{\s*"id"\s+"elementid"\s+"'+re.escape(identifier)+r'"')
+    found=list(pattern.finditer(text))
+    if len(found)!=1: raise ValueError('Unknown or duplicate graph element '+str(identifier))
+    match=found[0];depth=1;end=None
+    for token in re.finditer(r'"(?:\\.|[^"\\])*"|[{}]',text[match.end():],re.S):
+        if token.group()=='{':depth+=1
+        elif token.group()=='}':
+            depth-=1
+            if not depth:end=match.end()+token.end();break
+    if end is None:raise ValueError('Unbalanced graph element')
+    node={'id':identifier,'type':match[1],'start':match.start(),'end':end}
+    return node,text[node['start']:end]
+
+
+def _float_scalar_by_id(text,identifier,field,value):
+    node,body=_by_id(text,identifier)
+    body=_replace_scalar(body,field,'float',_num(value,-1e7,1e7,field))
+    return text[:node['start']]+body+text[node['end']:]
+
+
+def _channels_to(text, identifier, field):
+    return [(a,b,c) for a,b,c in blocks(text,'DmeChannel') if attr(c,'toElement')==identifier and attr(c,'toAttribute')==field]
+
+
+def _float_binding(text, identifier, field):
+    """Follow actual mode=3 control input through an optional lerp operator."""
+    outgoing=_channels_to(text,identifier,field)
+    if len(outgoing)!=1: raise ValueError('Expected one output channel for '+field)
+    _,_,channel=outgoing[0]; mode=attr(channel,'mode'); op=None;lo=0.;hi=1.
+    if mode=='1':
+        opid=attr(channel,'fromElement');_,op=_by_id(text,opid)
+        if not op.startswith('"DmeExpressionOperator"') or attr(op,'expr')!='lerp(value, lo, hi)' or attr(channel,'fromAttribute')!='result':
+            raise ValueError('Unsupported output operator for '+field)
+        lo=float(attr(op,'lo'));hi=float(attr(op,'hi'))
+        if not math.isfinite(lo) or not math.isfinite(hi) or hi<=lo: raise ValueError('Invalid operator bounds')
+        incoming=_channels_to(text,opid,'value')
+        if len(incoming)!=1: raise ValueError('Expected one operator input channel')
+        _,_,channel=incoming[0]
+    elif mode!='3': raise ValueError('Unsupported channel mode')
+    if attr(channel,'mode')!='3' or attr(channel,'fromAttribute')!='value': raise ValueError('Unsupported control input')
+    controlid=attr(channel,'fromElement'); _,control=_by_id(text,controlid)
+    if attr(control,'channel')!=attr(channel,'id'): raise ValueError('Control/channel link mismatch')
+    return {'channel_id':attr(channel,'id'),'control_id':controlid,'operator_id':attr(op,'id') if op else None,'lo':lo,'hi':hi,'scaled':op is not None}
+
+
+def _set_float_log(text, channel_id, values, raw_times=None):
+    node,ch=_by_id(text,channel_id)
+    if node['type']!='DmeChannel' or attr(ch,'mode')!='3': raise ValueError('Expected a mode=3 channel')
+    if len(list(blocks(ch,'DmeFloatLogLayer')))!=1 or re.search(r'"compressed"\s+"binary"\s*"\s*[^\s"]',ch,re.S): raise ValueError('Unsupported float layer')
+    tm=re.search(r'"times"\s+"time_array"\s*\[(.*?)\]',ch,re.S);vm=re.search(r'"values"\s+"float_array"\s*\[(.*?)\]',ch,re.S);cm=re.search(r'"curvetypes"\s+"int_array"\s*\[(.*?)\]',ch,re.S)
+    if not tm or not vm or not cm: raise ValueError('Missing log arrays')
+    oldtimes=re.findall(r'"([^"\n]+)"',tm[1]); oldvals=re.findall(r'"([^"\n]+)"',vm[1]); curves=re.findall(r'"([^"\n]+)"',cm[1])
+    if len(oldtimes)!=len(oldvals): raise ValueError('Inconsistent float keys')
+    if raw_times is None:
+        if oldtimes: raw_times=[float(x) for x in oldtimes]
+        else:
+            clips=[c for _,_,c in blocks(text,'DmeChannelsClip') if channel_id in re.findall(r'"element"\s+"([^"\n]+)"',c)]
+            if len(clips)!=1: raise ValueError('Cannot derive raw time for an empty channel')
+            frames=list(blocks(clips[0],'DmeTimeFrame'))
+            if not frames or float(attr(frames[0][2],'scale') or 1)!=1: raise ValueError('Unsupported clip time scale')
+            f=frames[0][2];raw_times=[float(attr(f,'offset') or 0)-float(attr(f,'start') or 0)]
+        if len(values)==1: values=values*len(raw_times)
+    if len(raw_times)!=len(values) or not raw_times or any(a>=b for a,b in zip(raw_times,raw_times[1:])): raise ValueError('Invalid key arrays')
+    if curves and len(raw_times)!=len(oldtimes): raise ValueError('Cannot change key count without discarding curve types')
+    for t in raw_times:_num(t,-86400,86400,'raw time')
+    vals=[_num(v,-1e7,1e7,'channel value') for v in values]
+    edits=[(tm.start(1),tm.end(1),'\n'+',\n'.join('"'+format(v,'.6f')+'"' for v in raw_times)+'\n'),(vm.start(1),vm.end(1),'\n'+',\n'.join('"'+v+'"' for v in vals)+'\n')]
+    for a,b,replacement in sorted(edits,reverse=True):ch=ch[:a]+replacement+ch[b:]
+    return text[:node['start']]+ch+text[node['end']:], {'channel_id':channel_id,'raw_times':raw_times,'curvetypes_preserved':True}
+
+
+def _set_float_property(text, identifier, field, value, raw_times=None):
+    binding=_float_binding(text,identifier,field)
+    vals=value if isinstance(value,list) else [value]
+    for v in vals: _num(v,-1e7,1e7,field)
+    if binding['scaled']:
+        if any(v<binding['lo'] or v>binding['hi'] for v in vals): raise ValueError(f'{field} must be within operator bounds {binding["lo"]}..{binding["hi"]}')
+        normalized=[(v-binding['lo'])/(binding['hi']-binding['lo']) for v in vals]
+    else: normalized=vals
+    text,log=_set_float_log(text,binding['channel_id'],normalized,raw_times)
+    # Cached object/operator/control fields correspond to the first key; runtime
+    # computes the active value from the log and lerp when the scene is loaded.
+    text=_float_scalar_by_id(text,binding['control_id'],'value',normalized[0])
+    if binding['operator_id']:
+        text=_float_scalar_by_id(text,binding['operator_id'],'value',normalized[0])
+        text=_float_scalar_by_id(text,binding['operator_id'],'result',vals[0])
+    text=_float_scalar_by_id(text,identifier,field,vals[0])
+    return text, {**binding,**log,'field':field,'values':vals,'normalized_values':normalized}
+
+
+def set_light(text, name, intensity=None, range=None, attenuation=None, color=None, raw_times=None):
+    """Edit native point-light mode=3 logs; color is RGB in 0..255."""
+    if all(x is None for x in (intensity,range,attenuation,color)): raise ValueError('No light values specified')
+    _,_,light=one(text,'DmeGamePointLight',name);lid=attr(light,'id');reports=[]
+    for field,value in [('intensity',intensity),('range',range),('attenuation',attenuation)]:
+        if value is None:continue
+        values=value if isinstance(value,list) else [value]
+        if field=='attenuation' and any(v<0 or v>1 for v in values): raise ValueError('attenuation must be between 0 and 1')
+        text,report=_set_float_property(text,lid,field,value,raw_times);reports.append(report)
+    if color is not None:
+        colors=color if color and isinstance(color[0],(list,tuple)) else [color]
+        for rgb in colors:
+            if len(rgb)!=3 or any(isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) or not 0<=v<=255 for v in rgb): raise ValueError('color must be RGB 0..255')
+        links=_channels_to(text,lid,'color')
+        if len(links)!=1 or attr(links[0][2],'mode')!='1': raise ValueError('Expected one color output channel')
+        opid=attr(links[0][2],'fromElement');_,op=_by_id(text,opid)
+        if not op.startswith('"DmePackColorOperator"') or attr(links[0][2],'fromAttribute')!='color': raise ValueError('Unsupported color operator')
+        for i,component in enumerate(('red','green','blue')):
+            inputs=_channels_to(text,opid,component)
+            if len(inputs)!=1 or attr(inputs[0][2],'mode')!='3': raise ValueError('Unsupported color control')
+            ch=inputs[0][2];cid=attr(ch,'fromElement');_,control=_by_id(text,cid)
+            if attr(control,'channel')!=attr(ch,'id'):raise ValueError('Color channel/control mismatch')
+            values=[rgb[i]/255 for rgb in colors]
+            text,rep=_set_float_log(text,attr(ch,'id'),values,raw_times)
+            text=_float_scalar_by_id(text,cid,'value',values[0]);text=_float_scalar_by_id(text,opid,component,values[0]);reports.append({'field':'color_'+component,**rep})
+        def set_color(text, identifier, rgba):
+            node,body=_by_id(text,identifier);body=_replace_scalar(body,'color','color',' '.join(str(int(round(v))) for v in rgba))
+            return text[:node['start']]+body+text[node['end']:]
+        rgba=list(colors[0])+[255];text=set_color(text,opid,rgba);text=set_color(text,lid,rgba)
+    return text, {'light':name,'type':'DmeGamePointLight','properties':reports,'color':color,'timing':'raw DMX times','curvetypes_preserved':True}
+
+
+def assign_shot_camera(text, shot, camera):
+    _,_,clip=one(text,'DmeFilmClip',shot);sid=attr(clip,'id')
+    _,_,cam=one(text,'DmeCamera',camera);cid=attr(cam,'id')
+    if cid not in {item['id'] for item in list_shot_cameras(text,shot)['cameras']}: raise ValueError('Camera does not belong to the selected shot')
+    nodes=graph_index(text);sn=nodes[sid]
+    candidates=[]
+    for m in re.finditer(r'"camera"\s+"DmeCamera"\s*\{',clip):
+        a=sn['start']+m.start();
+        if not any(n['id']!=sid and sn['start']<n['start']<=a<n['end']<=sn['end'] for n in nodes.values()):candidates.append(m)
+    if candidates:
+        if len(candidates)!=1: raise ValueError('Ambiguous inline camera')
+        absolute=sn['start']+candidates[0].start(); match=re.search(r'"DmeCamera"\s*\{',text[absolute:]); cs=absolute+match.start()
+        old=next((n for n in nodes.values() if n['start']==cs and n['type']=='DmeCamera'),None)
+        if not old: raise ValueError('Missing inline camera element')
+        oldtext=text[old['start']:old['end']]
+        text=text[:old['start']]+'"element" "'+cid+'"'+text[old['end']:]+'\n'+oldtext+'\n'
+    else:
+        text,_=set_element_attr(text,sid,'camera',cid)
+    return text, {'shot':shot,'camera':camera,'camera_id':cid,'editor_reloaded':False}
+
+
+
+def duplicate_shot(text, shot, new_name, start=None, auto_extend=True):
+    """Clone a shot and, by default, extend its enclosing sequence if needed."""
+    original_clips=list(blocks(text,'DmeFilmClip'))
+    if not original_clips: raise ValueError('No sequence')
+    sequence=original_clips[0][2];seqname=attr(sequence,'name');seqid=attr(sequence,'id')
+    if seqname in (shot,new_name): raise ValueError('Expected a nested shot')
+    text,report=_duplicate_shot_unextended(text,shot,new_name,start)
+    _,_,new=one(text,'DmeFilmClip',new_name);nf=list(blocks(new,'DmeTimeFrame'))
+    _,_,parent=one(text,'DmeFilmClip',seqname);pf=list(blocks(parent,'DmeTimeFrame'))
+    if not nf or not pf: raise ValueError('Missing sequence or shot timing')
+    n=nf[0][2];p=pf[0][2]
+    if float(attr(p,'scale') or 1)!=1: raise ValueError('Unsupported sequence time scale')
+    # Child clip start is in the sequence's local timeline, whose visible
+    # window begins at its offset (sequence start belongs to its parent).
+    begin=float(attr(p,'offset') or 0);duration=float(attr(p,'duration') or 0)
+    shot_start=float(attr(n,'start') or 0);shot_duration=float(attr(n,'duration') or 0)
+    if shot_start<begin: raise ValueError('New shot begins before sequence offset; shifting sequence would change existing timing')
+    desired=max(duration,shot_start+shot_duration-begin)
+    if desired>duration and auto_extend:
+        text,_=set_shot_timing(text,seqname,duration=desired)
+    report.update({'sequence_id':seqid,'sequence_duration_before':duration,'sequence_duration_after':desired if auto_extend else duration,'sequence_auto_extended':bool(auto_extend and desired>duration),'shot_end_beyond_sequence':bool(not auto_extend and desired>duration)})
+    return text,report
+
+
+def transform_animated_object(text, name, kind, translation=None, rotation=None, object_id=None):
+    """Apply parent-coordinate translation and/or left-multiplied XYZW rotation.
+
+    All existing root keys, the transform control and cached transform change
+    together; key times, tangents and curve-type arrays are preserved.
+    """
+    if kind not in ('DmeCamera','DmeGamePointLight','DmeGameModel','DmeGameParticleSystem','DmeDag'): raise ValueError('Unsupported object type')
+    if translation is None and rotation is None: raise ValueError('No transform specified')
+    delta=[float(x) for x in _vector(translation,3,'translation').split()] if translation is not None else None
+    q=[float(x) for x in _vector(rotation,4,'rotation').split()] if rotation is not None else None
+    def move(value,field):
+        parts=[float(x) for x in value.split()]
+        if field=='position':
+            if len(parts)!=3:raise ValueError('Invalid position')
+            return _vector([a+b for a,b in zip(parts,delta)],3,field)
+        if len(parts)!=4:raise ValueError('Invalid orientation')
+        x,y,z,w=q; a,b,c,d=parts
+        return _vector([w*a+x*d+y*c-z*b,w*b-x*c+y*d+z*a,w*c+x*b-y*a+z*d,w*d-x*a-y*b-z*c],4,field)
+    reports=[]
+    for field,value,typ,controlattr in [('position',delta,'vector3','valuePosition'),('orientation',q,'quaternion','valueOrientation')]:
+        if value is None:continue
+        if object_id is None:
+            _,_,obj=one(text,kind,name)
+        else:
+            object_node,obj=_by_id(text,object_id)
+            if object_node['type']!=kind or attr(obj,'name')!=name: raise ValueError('Object ID/type/name mismatch')
+        (_,_,transform),_=_transform(text,obj);tid=attr(transform,'id')
+        drivers=_channels_to(text,tid,field)
+        if len(drivers)>1:raise ValueError('Multiple transform channels')
+        if drivers:
+            _,_,ch=drivers[0];cid=attr(ch,'id')
+            if attr(ch,'mode')!='3' or attr(ch,'fromAttribute')!=controlattr:raise ValueError('Unsupported transform channel')
+            if re.search(r'"compressed"\s+"binary"\s*"\s*[^\s"]',ch,re.S):raise ValueError('Compressed transform log')
+            layer='DmeVector3LogLayer' if field=='position' else 'DmeQuaternionLogLayer'
+            if len(list(blocks(ch,layer)))!=1:raise ValueError('Expected one transform layer')
+            vals=re.search(r'"values"\s+"'+typ+r'_array"\s*\[(.*?)\]',ch,re.S)
+            if not vals:raise ValueError('Missing transform values')
+            oldvals=re.findall(r'"([^"\n]+)"',vals[1]);repl='\n'+',\n'.join('"'+move(x,field)+'"' for x in oldvals)+'\n' if oldvals else ''
+            ch=ch[:vals.start(1)]+repl+ch[vals.end(1):]
+            if attr(ch,'defaultvalue') is not None:ch=_replace_scalar(ch,'defaultvalue',typ,move(attr(ch,'defaultvalue'),field))
+            node,_=_by_id(text,cid);text=text[:node['start']]+ch+text[node['end']:]
+            controlid=attr(ch,'fromElement');controlnode,control=_by_id(text,controlid)
+            control=_replace_scalar(control,controlattr,typ,move(attr(control,controlattr) or '',field))
+            text=text[:controlnode['start']]+control+text[controlnode['end']:]
+            count=len(oldvals)
+        else:count=0
+        node,transform=_by_id(text,tid);transform=_replace_scalar(transform,field,typ,move(attr(transform,field) or '',field));text=text[:node['start']]+transform+text[node['end']:]
+        reports.append({'field':field,'keys_transformed':count,'animated':bool(drivers),'times_preserved':True,'curvetypes_preserved':True})
+    return text, {'name':name,'kind':kind,'translation':translation,'rotation_xyzw':rotation,'coordinate_space':'parent','fields':reports}
+
+
+def inspect_shot_camera(text, shot):
+    """Read the direct shot camera even when Valve serializes it inline."""
+    _,_,clip=one(text,'DmeFilmClip',shot);sid=attr(clip,'id');nodes=graph_index(text);owner=nodes[sid]
+    matches=[]
+    for m in re.finditer(r'"camera"\s+"(element|DmeCamera)"\s*(?:"([^"\n]*)"|\{)',clip):
+        pos=owner['start']+m.start()
+        if any(n['id']!=sid and owner['start']<n['start']<=pos<n['end']<=owner['end'] for n in nodes.values()): continue
+        if m[1]=='element': identifier=m[2]
+        else:
+            typepos=owner['start']+m.start(1)-1
+            entry=next((n for n in nodes.values() if n['start']==typepos and n['type']=='DmeCamera'),None)
+            if not entry: raise ValueError('Missing inline shot camera')
+            identifier=entry['id']
+        matches.append(identifier)
+    if len(matches)!=1: raise ValueError('Missing or ambiguous direct shot camera')
+    node=nodes.get(matches[0])
+    if node is None or node['type']!='DmeCamera': raise ValueError('Shot camera reference missing or invalid')
+    return {'shot':shot,'camera_id':node['id'],'camera':node['name']}
+
+
+def _particle(text,name):
+    _,_,particle=one(text,'DmeGameParticleSystem',name)
+    return particle,attr(particle,'id')
+
+
+def _particle_cp(text,name,index):
+    if isinstance(index,bool) or not isinstance(index,int) or index<0 or index>63:raise ValueError('Invalid control point index')
+    particle,pid=_particle(text,name)
+    match=re.search(r'"controlPoints"\s+"element_array"\s*\[(.*?)\]',particle,re.S)
+    if not match:raise ValueError('Particle control points missing')
+    refs=re.findall(r'"element"\s+"([^"\n]*)"',match[1])
+    if index>=len(refs) or not refs[index]:raise ValueError('Control point is absent')
+    tid=refs[index];dags=[b for _,_,b in blocks(particle,'DmeDag') if attr(b,'name')=='controlPoint'+str(index) and attr(b,'transform')==tid]
+    if len(dags)!=1:raise ValueError('Expected one matching particle control point DAG')
+    return {'particle_id':pid,'control_point':index,'dag_id':attr(dags[0],'id'),'transform_id':tid,'name':'controlPoint'+str(index)}
+
+
+def set_particle_keyframes(text,name,field,raw_times,values):
+    """Replace explicit BoolLog keys; raw times are DMX log coordinates."""
+    if field not in ('emitting','simulating','visible'):raise ValueError('Unsupported particle switch')
+    if not isinstance(raw_times,list) or not isinstance(values,list) or not raw_times or len(raw_times)!=len(values) or len(values)>4096:raise ValueError('Invalid key arrays')
+    if any(not isinstance(x,bool) for x in values):raise ValueError('Boolean values required')
+    for x in raw_times:_num(x,-86400,86400,'raw time')
+    if any(a>=b for a,b in zip(raw_times,raw_times[1:])):raise ValueError('Raw times must strictly increase')
+    _,pid=_particle(text,name);channels=_channels_to(text,pid,field)
+    if len(channels)!=1:raise ValueError('Expected one particle switch channel')
+    _,_,channel=channels[0];cid=attr(channel,'id')
+    if attr(channel,'mode')!='3' or len(list(blocks(channel,'DmeBoolLogLayer')))!=1:raise ValueError('Unsupported particle switch log')
+    if re.search(r'"compressed"\s+"binary"\s*"\s*[^\s"]',channel,re.S):raise ValueError('Compressed particle log')
+    tm=re.search(r'"times"\s+"time_array"\s*\[(.*?)\]',channel,re.S);vm=re.search(r'"values"\s+"bool_array"\s*\[(.*?)\]',channel,re.S);cm=re.search(r'"curvetypes"\s+"int_array"\s*\[(.*?)\]',channel,re.S)
+    if not tm or not vm or not cm:raise ValueError('Missing BoolLog arrays')
+    oldtimes=re.findall(r'"([^"\n]+)"',tm[1]); oldvalues=re.findall(r'"([^"\n]+)"',vm[1]);curves=re.findall(r'"([^"\n]+)"',cm[1])
+    if len(oldtimes)!=len(oldvalues):raise ValueError('Inconsistent BoolLog')
+    if curves and len(values)!=len(oldtimes):raise ValueError('Cannot change key count without discarding curve types')
+    edits=[(tm.start(1),tm.end(1),'\n'+',\n'.join('"'+format(x,'.6f')+'"' for x in raw_times)+'\n'),(vm.start(1),vm.end(1),'\n'+',\n'.join('"'+('1' if x else '0')+'"' for x in values)+'\n')]
+    for a,b,replacement in sorted(edits,reverse=True):channel=channel[:a]+replacement+channel[b:]
+    n,_=_by_id(text,cid);text=text[:n['start']]+channel+text[n['end']:]
+    n,p=_by_id(text,pid);before=p.find('"children"')
+    if before<0:raise ValueError('Particle children missing')
+    # Only direct prefix fields when visible, and fields following children for the rest.
+    if field=='visible':p=_replace_scalar(p[:before],field,'bool','1' if values[0] else '0')+p[before:]
+    else:p=_replace_scalar(p,field,'bool','1' if values[0] else '0')
+    text=text[:n['start']]+p+text[n['end']:]
+    return text,{'particle':name,'field':field,'channel_id':cid,'raw_times':raw_times,'values':values,'curvetypes_preserved':True}
+
+
+def set_particle(text,name,emitting=None,simulating=None,visible=None):
+    """Set each existing switch key to a constant, preserving key times/curves."""
+    if all(v is None for v in (emitting,simulating,visible)):raise ValueError('No particle properties specified')
+    reports=[]
+    for field,value in [('emitting',emitting),('simulating',simulating),('visible',visible)]:
+        if value is None:continue
+        if not isinstance(value,bool):raise ValueError('Switches must be bool')
+        _,pid=_particle(text,name);channels=_channels_to(text,pid,field)
+        if len(channels)!=1:raise ValueError('Expected one particle switch channel')
+        ch=channels[0][2];tm=re.search(r'"times"\s+"time_array"\s*\[(.*?)\]',ch,re.S)
+        if not tm:raise ValueError('Missing BoolLog times')
+        raw=[float(x) for x in re.findall(r'"([^"\n]+)"',tm[1])]
+        if not raw:raise ValueError('Empty switch log; supply explicit raw keyframes')
+        text,report=set_particle_keyframes(text,name,field,raw,[value]*len(raw));reports.append(report)
+    return text,{'particle':name,'constant_switches':reports,'all_existing_switch_keys_replaced':True}
+
+
+def transform_particle_control_point(text,name,index=0,translation=None,rotation=None):
+    cp=_particle_cp(text,name,index)
+    text,report=transform_animated_object(text,cp['name'],'DmeDag',translation,rotation,object_id=cp['dag_id'])
+    return text,{'particle':name,**cp,'transform':report,'space':'particle local'}
+
+
+def set_particle_control_point_keyframes(text,name,index,field,raw_times,values):
+    """Animate an existing particle control point position or XYZW orientation."""
+    if field not in ('position','orientation'):raise ValueError('Unsupported control point field')
+    if not isinstance(raw_times,list) or not isinstance(values,list) or not raw_times or len(raw_times)!=len(values) or len(values)>4096:raise ValueError('Invalid key arrays')
+    for time in raw_times:_num(time,-86400,86400,'raw time')
+    if any(a>=b for a,b in zip(raw_times,raw_times[1:])):raise ValueError('Raw times must strictly increase')
+    cp=_particle_cp(text,name,index);channels=_channels_to(text,cp['transform_id'],field)
+    if len(channels)!=1:raise ValueError('Expected one control point animation channel')
+    channel=channels[0][2];typ='vector3' if field=='position' else 'quaternion';dim=3 if field=='position' else 4
+    if attr(channel,'mode')!='3' or attr(channel,'fromAttribute')!=('valuePosition' if dim==3 else 'valueOrientation'):raise ValueError('Unsupported control point channel')
+    if len(list(blocks(channel,'DmeVector3LogLayer' if dim==3 else 'DmeQuaternionLogLayer')))!=1 or re.search(r'"compressed"\s+"binary"\s*"\s*[^\s"]',channel,re.S):raise ValueError('Unsupported control point log')
+    t=re.search(r'"times"\s+"time_array"\s*\[(.*?)\]',channel,re.S);v=re.search(r'"values"\s+"'+typ+r'_array"\s*\[(.*?)\]',channel,re.S);c=re.search(r'"curvetypes"\s+"int_array"\s*\[(.*?)\]',channel,re.S)
+    if not t or not v or not c:raise ValueError('Missing log arrays')
+    oldtimes=re.findall(r'"([^"\n]+)"',t[1]);oldvalues=re.findall(r'"([^"\n]+)"',v[1]);curves=re.findall(r'"([^"\n]+)"',c[1])
+    if len(oldtimes)!=len(oldvalues):raise ValueError('Inconsistent control point log')
+    if curves and len(values)!=len(oldtimes):raise ValueError('Cannot change key count without discarding curve types')
+    rendered=[_vector(value,dim,field) for value in values]
+    changes=[(t.start(1),t.end(1),'\n'+',\n'.join('"'+format(x,'.6f')+'"' for x in raw_times)+'\n'),(v.start(1),v.end(1),'\n'+',\n'.join('"'+x+'"' for x in rendered)+'\n')]
+    for a,b,replacement in sorted(changes,reverse=True):channel=channel[:a]+replacement+channel[b:]
+    node,_=_by_id(text,attr(channel,'id'));text=text[:node['start']]+channel+text[node['end']:]
+    for identifier,attribute in [(attr(channel,'fromElement'),'valuePosition' if dim==3 else 'valueOrientation'),(cp['transform_id'],field)]:
+        node,body=_by_id(text,identifier);body=_replace_scalar(body,attribute,typ,rendered[0]);text=text[:node['start']]+body+text[node['end']:]
+    return text,{'particle':name,**cp,'field':field,'channel_id':attr(channel,'id'),'raw_times':raw_times,'space':'particle local','curvetypes_preserved':True}
+
+
+def set_particle_wrapper_transform(text,name,position=None,quaternion=None):
+    """Place the existing containing DAG in its parent's coordinates, not a bone binding."""
+    if position is None and quaternion is None:raise ValueError('No wrapper transform specified')
+    _,pid=_particle(text,name);nodes=graph_index(text);owners=[]
+    for node in nodes.values():
+        if node['type']!='DmeDag':continue
+        body=text[node['start']:node['end']]
+        for m in re.finditer(r'"element"\s+"'+re.escape(pid)+r'"',body):
+            absolute=node['start']+m.start()
+            if not any(other['id']!=node['id'] and node['start']<other['start']<=absolute<other['end']<=node['end'] for other in nodes.values()):owners.append(node)
+    if len(owners)!=1:raise ValueError('Expected one direct wrapper DAG')
+    node=owners[0];body=text[node['start']:node['end']];(_,_,transform),_=_transform(text,body);tid=attr(transform,'id')
+    for field,typ,value in [('position','vector3',position),('orientation','quaternion',quaternion)]:
+        if value is None:continue
+        if _channels_to(text,tid,field):raise ValueError('Wrapper transform is animated; use its existing channel')
+        tn,tr=_by_id(text,tid);tr=_replace_scalar(tr,field,typ,_vector(value,3 if field=='position' else 4,field));text=text[:tn['start']]+tr+text[tn['end']:]
+    return text,{'particle':name,'wrapper_dag_id':node['id'],'transform_id':tid,'position':position,'quaternion':quaternion,'space':'wrapper parent','attached_to_bone':False}
+
+
+def inspect_dag_hierarchy(text, kind, name, object_id=None):
+    """Inspect direct children edges from object toward scene; no world evaluation."""
+    allowed=('DmeDag','DmeGameModel','DmeCamera','DmeGamePointLight','DmeGameParticleSystem')
+    if kind not in allowed:raise ValueError('Unsupported DAG object type')
+    if object_id:
+        obj,block=_by_id(text,object_id)
+        if obj['type']!=kind or attr(block,'name')!=name:raise ValueError('Object ID/type/name mismatch')
+    else:
+        a,b,block=one(text,kind,name);object_id=attr(block,'id')
+    nodes=graph_index(text)
+    def parent_of(child_id):
+        child=nodes[child_id];positions=[m.start() for m in re.finditer(r'"element"\s+"'+re.escape(child_id)+r'"',text)]
+        positions.append(child['start'])
+        parents={}
+        for pos in positions:
+            containers=[n for n in nodes.values() if n['id']!=child_id and n['start']<pos<n['end']]
+            if not containers:continue
+            parent=min(containers,key=lambda n:n['end']-n['start'])
+            if parent['type'] not in allowed:continue
+            body=text[parent['start']:parent['end']]
+            opening=re.search(r'"children"\s+"element_array"\s*\[',body)
+            if not opening:continue
+            begin=parent['start']+opening.end();depth=1;end=None
+            for token in re.finditer(r'"(?:\\.|[^"\\])*"|[\[\]]',text[begin:parent['end']],re.S):
+                if token.group()=='[':depth+=1
+                elif token.group()==']':
+                    depth-=1
+                    if not depth:end=begin+token.start();break
+            if end is not None and begin<=pos<end:parents[parent['id']]=parent
+        if len(parents)>1:raise ValueError('Object has multiple DAG parents; no unique chain')
+        return next(iter(parents.values()),None)
+    chain=[];current=nodes[object_id];seen=set()
+    while current:
+        if current['id'] in seen:raise ValueError('Cycle in DAG parents')
+        seen.add(current['id']);_,body=_by_id(text,current['id'])
+        entry={'id':current['id'],'kind':current['type'],'name':current['name']}
+        try:
+            (_,_,tr),_=_transform(text,body);tid=attr(tr,'id')
+            entry.update({'transform_id':tid,'position':attr(tr,'position'),'orientation':attr(tr,'orientation'),
+                          'position_channels':[attr(c,'id') for _,_,c in _channels_to(text,tid,'position')],
+                          'orientation_channels':[attr(c,'id') for _,_,c in _channels_to(text,tid,'orientation')]})
+        except ValueError:entry['transform_unavailable']=True
+        chain.append(entry);current=parent_of(current['id'])
+    return {'object_id':object_id,'chain_object_to_root':chain,'world_transform_evaluated':False,'coordinate_note':'Transforms are in each parent coordinate system; animation may override cached values.'}
+
+
+def set_object_wrapper_transform(text,kind,name,position=None,quaternion=None,object_id=None):
+    """Set direct wrapper DAG in parent coordinates; never silently move scene root."""
+    if position is None and quaternion is None:raise ValueError('No wrapper transform specified')
+    info=inspect_dag_hierarchy(text,kind,name,object_id)
+    chain=info['chain_object_to_root']
+    if len(chain)<2 or chain[1]['kind']!='DmeDag' or chain[1]['name']!=name:
+        raise ValueError('No uniquely named object wrapper; refusing to move a shared group or scene root')
+    wrapper=chain[1];tid=wrapper.get('transform_id')
+    if not tid:raise ValueError('Wrapper transform missing')
+    _,wrapper_body=_by_id(text,wrapper['id'])
+    m=re.search(r'"children"\s+"element_array"\s*\[',wrapper_body)
+    if not m: raise ValueError('Wrapper children missing')
+    depth=1;braces=0;commas=0;has_item=False;closed=False
+    for token in re.finditer(r'"(?:\\.|[^"\\])*"|[{},\[\]]',wrapper_body[m.end():],re.S):
+        v=token.group()
+        if v=='[':depth+=1
+        elif v==']':
+            depth-=1
+            if depth==0:closed=True;break
+        elif v=='{':braces+=1
+        elif v=='}':braces-=1
+        elif v==',' and depth==1 and braces==0:commas+=1
+        elif v.startswith('\"') and depth==1 and braces==0:has_item=True
+    if not closed or (1+commas if has_item else 0)!=1:
+        raise ValueError('Wrapper has multiple or unsupported children; refusing to move shared objects')
+    for field,typ,value in [('position','vector3',position),('orientation','quaternion',quaternion)]:
+        if value is None:continue
+        if _channels_to(text,tid,field):raise ValueError('Wrapper is animated; edit its channels instead')
+        node,body=_by_id(text,tid);body=_replace_scalar(body,field,typ,_vector(value,3 if field=='position' else 4,field));text=text[:node['start']]+body+text[node['end']:]
+    return text,{'object':name,'kind':kind,'wrapper_id':wrapper['id'],'transform_id':tid,'position':position,'quaternion':quaternion,'coordinate_space':'wrapper parent','world_transform_evaluated':False}
+
+
+def list_shot_cameras(text,shot):
+    """List cameras serialized inside or directly referenced by a shot graph."""
+    a,b,clip=one(text,'DmeFilmClip',shot)
+    refs=set(re.findall(r'"element"\s+"([^"\n]+)"',clip))
+    graph=graph_index(text)
+    cameras=[{'id':n['id'],'name':n['name']} for n in graph.values() if n['type']=='DmeCamera' and (n['id'] in refs or (a<n['start'] and n['end']<b))]
+    cameras.sort(key=lambda x: (str(x['name']),x['id']))
+    try: active=inspect_shot_camera(text,shot)['camera_id']
+    except ValueError: active=None
+    for camera in cameras: camera['active']=camera['id']==active
+    return {'shot':shot,'shot_id':attr(clip,'id'),'cameras':cameras,'count':len(cameras),'membership':'inline or referenced by shot graph'}
+
+
+def freeze_model_root_motion(text, model, axes='xy', anchor=None, object_id=None):
+    """Freeze selected model-root position axes at cached or explicit anchor.
+
+    The anchor defaults to the saved root DmeTransform.position, not the first
+    animation key. Existing key times, curve types, unselected axes and all
+    other channels are retained. This is a parent-coordinate operation.
+    """
+    if not isinstance(axes,str) or not axes or any(a not in 'xyz' for a in axes) or len(set(axes))!=len(axes):
+        raise ValueError('axes must be a nonempty selection of x, y, z without repeats')
+    selector=object_id or model
+    _,_,obj=one(text,'DmeGameModel',selector);mid=attr(obj,'id');name=attr(obj,'name')
+    if object_id and model not in (name,mid):raise ValueError('object_id does not identify the requested model')
+    (_,_,tr),_=_transform(text,obj);tid=attr(tr,'id')
+    cached=attr(tr,'position')
+    if cached is None:raise ValueError('Model root position missing')
+    try: cached_vec=[float(x) for x in cached.split()]
+    except ValueError:raise ValueError('Invalid cached model root position')
+    if len(cached_vec)!=3 or any(not math.isfinite(x) for x in cached_vec):raise ValueError('Invalid cached model root position')
+    anchored=[float(x) for x in _vector(anchor,3,'anchor').split()] if anchor is not None else cached_vec[:]
+    selected={ 'xyz'.index(c) for c in axes }
+    def freeze(value):
+        parts=value.split()
+        try: vector=[float(x) for x in parts]
+        except ValueError:raise ValueError('Invalid root position vector')
+        if len(vector)!=3:raise ValueError('Invalid root position vector')
+        _vector(vector,3,'root position')
+        return ' '.join(_num(anchored[i],-1e7,1e7,'anchor') if i in selected else parts[i] for i in range(3))
+    channels=_channels_to(text,tid,'position')
+    if len(channels)!=1:raise ValueError('Expected exactly one root position channel')
+    _,_,channel=channels[0];cid=attr(channel,'id')
+    if attr(channel,'mode')!='3' or attr(channel,'fromAttribute')!='valuePosition':raise ValueError('Unsupported root channel binding')
+    if len(list(blocks(channel,'DmeVector3LogLayer')))!=1 or re.search(r'"compressed"\s+"binary"\s*"\s*[^\s"]',channel,re.S):raise ValueError('Unsupported compressed or multi-layer root log')
+    times=re.search(r'"times"\s+"time_array"\s*\[(.*?)\]',channel,re.S)
+    values=re.search(r'"values"\s+"vector3_array"\s*\[(.*?)\]',channel,re.S)
+    if not times or not values:raise ValueError('Missing root position keys')
+    rawtimes=re.findall(r'"([^"\n]+)"',times[1]);oldvalues=re.findall(r'"([^"\n]+)"',values[1])
+    if not oldvalues or len(rawtimes)!=len(oldvalues):raise ValueError('Missing or inconsistent root position keys')
+    newvalues='\n'+',\n'.join('"'+freeze(value)+'"' for value in oldvalues)+'\n'
+    channel=channel[:values.start(1)]+newvalues+channel[values.end(1):]
+    if attr(channel,'defaultvalue') is not None:channel=_replace_scalar(channel,'defaultvalue','vector3',freeze(attr(channel,'defaultvalue')))
+    node,_=_by_id(text,cid);text=text[:node['start']]+channel+text[node['end']:]
+    controlid=attr(channel,'fromElement');node,control=_by_id(text,controlid)
+    if node['type']!='DmeTransformControl':raise ValueError('Root channel does not originate in a transform control')
+    control=_replace_scalar(control,'valuePosition','vector3',freeze(attr(control,'valuePosition') or ''))
+    text=text[:node['start']]+control+text[node['end']:]
+    node,transform=_by_id(text,tid);transform=_replace_scalar(transform,'position','vector3',freeze(attr(transform,'position') or ''))
+    text=text[:node['start']]+transform+text[node['end']:]
+    return text,{'model':name,'model_id':mid,'transform_id':tid,'position_channel_id':cid,'control_id':controlid,'axes':axes,
+                 'anchor':anchored,'anchor_source':'explicit' if anchor is not None else 'cached_transform_position',
+                 'key_count':len(oldvalues),'raw_time_range':[float(rawtimes[0]),float(rawtimes[-1])],
+                 'key_times_preserved':True,'curvetypes_preserved':True,'unselected_axes_preserved':True,'other_channels_unchanged':True,
+                 'coordinate_space':'parent'}

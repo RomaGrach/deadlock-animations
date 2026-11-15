@@ -1,0 +1,4 @@
+interface:
+  display_name: "Deadlock Replays"
+  short_description: "Capture local demos and assemble Reels"
+  default_prompt: "Use $deadlock-reels with my machine configuration to create and verify a Deadlock video."

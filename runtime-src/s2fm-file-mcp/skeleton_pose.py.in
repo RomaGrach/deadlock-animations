@@ -1,0 +1,285 @@
+"""Read and bake existing Source 2 SFM skeleton graphs; no synthetic rig schema.
+
+Quaternion components are XYZW. Sampling between keys uses linear vector
+interpolation and shortest-path SLERP, and is not a live engine evaluation.
+Raw times are channel log times and may include SFM preroll.
+"""
+from __future__ import annotations
+import bisect
+import math
+import re
+import scene_authoring as dm
+
+
+def vadd(a,b):return [a[i]+b[i] for i in range(3)]
+def vsub(a,b):return [a[i]-b[i] for i in range(3)]
+def vmul(a,k):return [x*k for x in a]
+def vdot(a,b):return sum(x*y for x,y in zip(a,b))
+def vcross(a,b):return [a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]]
+def vlen(a):return math.sqrt(vdot(a,a))
+def vnorm(a):
+    n=vlen(a)
+    if n<1e-10:raise ValueError('Cannot normalize a zero vector')
+    return [x/n for x in a]
+def qnorm(q):
+    n=math.sqrt(sum(x*x for x in q))
+    if n<1e-10:raise ValueError('Invalid zero quaternion')
+    return [x/n for x in q]
+def qmul(a,b):
+    x,y,z,w=a;X,Y,Z,W=b
+    return [w*X+x*W+y*Z-z*Y,w*Y-x*Z+y*W+z*X,w*Z+x*Y-y*X+z*W,w*W-x*X-y*Y-z*Z]
+def qinv(q):
+    x,y,z,w=qnorm(q);return [-x,-y,-z,w]
+def qrotate(q,v):
+    x,y,z,_=qnorm(q);u=[x,y,z];t=vmul(vcross(u,v),2);return vadd(v,vadd(vmul(t,qnorm(q)[3]),vcross(u,t)))
+def qslerp(a,b,t):
+    a=qnorm(a);b=qnorm(b);dot=sum(x*y for x,y in zip(a,b))
+    if dot<0:b=[-x for x in b];dot=-dot
+    dot=min(1,max(-1,dot))
+    if dot>.9995:return qnorm([(1-t)*x+t*y for x,y in zip(a,b)])
+    theta=math.acos(dot);den=math.sin(theta)
+    return qnorm([(math.sin((1-t)*theta)*x+math.sin(t*theta)*y)/den for x,y in zip(a,b)])
+def qbetween(a,b):
+    a=vnorm(a);b=vnorm(b);d=vdot(a,b)
+    if d < -0.999999:
+        seed=[1,0,0] if abs(a[0])<.9 else [0,1,0]
+        axis=vnorm(vcross(a,seed));return [*axis,0.0]
+    return qnorm([*vcross(a,b),1+d])
+def compose(parent,local):
+    pp,pq=parent;lp,lq=local
+    return vadd(pp,qrotate(pq,lp)),qnorm(qmul(pq,lq))
+
+
+def _parse_values(text):
+    try:return [float(x) for x in text.split()]
+    except (ValueError,AttributeError):raise ValueError('Invalid transform vector in DMX')
+
+
+def _array(block,key,kind):
+    match=re.search(r'"'+re.escape(key)+r'"\s+"'+re.escape(kind)+r'"\s*\[(.*?)\]',block,re.S)
+    if not match:raise ValueError('Missing channel array '+key)
+    return match,re.findall(r'"([^"\n]+)"',match[1])
+
+
+class SkeletonScene:
+    """Index one actual DmeGameModel's bone DAG, transform channels and parents."""
+    def __init__(self,text,model_selector):
+        self.text=text;self.nodes=dm.graph_index(text)
+        _,_,model=dm.one(text,'DmeGameModel',model_selector)
+        self.model_id=dm.attr(model,'id');self.model_name=dm.attr(model,'name')
+        self.model_transform_id=dm.attr(model,'transform')
+        if self.model_transform_id not in self.nodes:raise ValueError('Model transform must be an existing element reference')
+        model_node=self.nodes[self.model_id]
+        candidates=[n for n in self.nodes.values() if n['type']=='DmeDag' and model_node['start']<n['start'] and n['end']<model_node['end'] and re.fullmatch(r'bone\s+\d+\s+\(.+\)',n['name'] or '')]
+        if not candidates:raise ValueError('No inline model bone DAGs; unsupported rig structure')
+        self.bones={};self._name_ids={}
+        for n in candidates:
+            block=text[n['start']:n['end']];m=re.fullmatch(r'bone\s+(\d+)\s+\((.+)\)',n['name'])
+            transform=dm.attr(block[:block.find('"shape"')],'transform')
+            if transform not in self.nodes:raise ValueError('Bone transform is not an existing reference: '+n['name'])
+            parents=[x for x in candidates if x['start']<n['start'] and n['end']<x['end']]
+            parent=min(parents,key=lambda x:x['end']-x['start'])['id'] if parents else None
+            info={'id':n['id'],'name':m[2],'index':int(m[1]),'dag_name':n['name'],'parent':parent,'transform_id':transform,
+                  'position_channel_id':None,'orientation_channel_id':None}
+            self.bones[n['id']]=info;self._name_ids.setdefault(m[2],[]).append(n['id'])
+        self._channels={}
+        for a,b,ch in dm.blocks(text,'DmeChannel'):
+            target=dm.attr(ch,'toElement');field=dm.attr(ch,'toAttribute')
+            if field not in ('position','orientation'):continue
+            self._channels.setdefault((target,field),[]).append({'id':dm.attr(ch,'id'),'block':ch,'start':a,'end':b})
+        for bone in self.bones.values():
+            for field in ('position','orientation'):
+                matches=self._channels.get((bone['transform_id'],field),[])
+                if len(matches)>1:raise ValueError('Multiple bone transform drivers: '+bone['name'])
+                if matches:bone[field+'_channel_id']=matches[0]['id']
+        self._log_cache={};self._world_chain={}
+        self._bone_transform_ids={b['transform_id'] for b in self.bones.values()}
+        self._operator_refs={}
+        for node in self.nodes.values():
+            if not re.search(r'(Operator|Constraint)',node['type'],re.I):continue
+            block=text[node['start']:node['end']]
+            for ref in re.findall(r'"element"\s+"([^"\n]+)"',block):
+                target=self.nodes.get(ref)
+                if target and target['type']=='DmeTransform':self._operator_refs.setdefault(ref,[]).append(node['id'])
+
+        known={c['id'] for matches in self._channels.values() for c in matches}
+        self._channel_frames={}
+        for a,b,clip in dm.blocks(text,'DmeChannelsClip'):
+            frames=list(dm.blocks(clip,'DmeTimeFrame'))
+            if not frames:raise ValueError('Channels clip has no timeframe')
+            frame=frames[0][2]
+            timing=tuple(float(dm.attr(frame,k) or default) for k,default in [('start','0'),('offset','0'),('scale','1')])
+            if not all(math.isfinite(x) for x in timing) or timing[2]<=0:raise ValueError('Invalid channel clip timeframe')
+            ids=set(re.findall(r'"element"\s+"([^"\n]+)"',clip)) & known
+            ids.update(n['id'] for n in self.nodes.values() if n['type']=='DmeChannel' and a<n['start'] and n['end']<b and n['id'] in known)
+            parents=[n for n in self.nodes.values() if n['type']=='DmeFilmClip' and n['start']<a and b<n['end']]
+            if not parents:raise ValueError('Channels clip is not inside a film clip')
+            shot=min(parents,key=lambda n:n['end']-n['start'])['id'];clip_id=dm.attr(clip,'id')
+            if not clip_id:raise ValueError('Channels clip ID missing')
+            for identifier in ids:self._channel_frames.setdefault(identifier,set()).add((clip_id,shot,*timing))
+
+
+    def resolve_bone(self,selector):
+        if selector in self.bones:return selector
+        found=self._name_ids.get(selector,[])
+        if len(found)!=1:raise ValueError('Bone name missing or ambiguous; use bone UUID: '+str(selector))
+        return found[0]
+
+    def _node_block(self,identifier):
+        n=self.nodes.get(identifier)
+        if not n:raise ValueError('Missing referenced DMX element '+str(identifier))
+        return self.text[n['start']:n['end']]
+
+    def _log(self,transform_id,field):
+        key=(transform_id,field)
+        if key in self._log_cache:return self._log_cache[key]
+        channels=self._channels.get(key,[])
+        if len(channels)>1:raise ValueError('Multiple transform drivers')
+        transform=self._node_block(transform_id);cached=_parse_values(dm.attr(transform,field))
+        dim=3 if field=='position' else 4
+        if len(cached)!=dim:raise ValueError('Invalid cached transform')
+        if not channels:
+            result={'times':[],'values':[],'default':cached,'channel':None};self._log_cache[key]=result;return result
+        ch=channels[0]['block'];kind='vector3' if dim==3 else 'quaternion';layer='DmeVector3LogLayer' if dim==3 else 'DmeQuaternionLogLayer'
+        if dm.attr(ch,'mode')!='3' or len(list(dm.blocks(ch,layer)))!=1:raise ValueError('Unsupported transform animation mode or multi-layer log')
+        if re.search(r'"compressed"\s+"binary"\s*"\s*[^\s"]',ch,re.S):raise ValueError('Compressed transform log unsupported')
+        _,times=_array(ch,'times','time_array');_,values=_array(ch,'values',kind+'_array');_,curves=_array(ch,'curvetypes','int_array')
+        if curves:raise ValueError('Nonempty curve types are not supported for faithful skeleton interpolation')
+        if len(times)!=len(values):raise ValueError('Inconsistent transform keys')
+        times=[float(x) for x in times];values=[_parse_values(x) for x in values]
+        if any(not math.isfinite(t) for t in times) or any(a>=b for a,b in zip(times,times[1:])):raise ValueError('Invalid or unordered key times')
+        if any(len(v)!=dim or any(not math.isfinite(x) for x in v) for v in values):raise ValueError('Invalid transform values')
+        default=cached
+        if dm.attr(ch,'usedefaultvalue')=='1':default=_parse_values(dm.attr(ch,'defaultvalue'))
+        elif not times:
+            control_id=dm.attr(ch,'fromElement');control=self.nodes.get(control_id)
+            expected='valuePosition' if dim==3 else 'valueOrientation'
+            if not control or control['type']!='DmeTransformControl' or dm.attr(ch,'fromAttribute')!=expected:
+                raise ValueError('Unkeyed transform has unsupported control source')
+            current=_parse_values(dm.attr(self._node_block(control_id),expected))
+            if len(current)!=dim:raise ValueError('Invalid unkeyed transform control')
+            # Different cached values mean the correct runtime source cannot be
+            # established from this saved graph alone.
+            difference=min(max(abs(x-y) for x,y in zip(current,cached)),max(abs(x+y) for x,y in zip(current,cached))) if dim==4 else max(abs(x-y) for x,y in zip(current,cached))
+            if difference>1e-5:raise ValueError('Unkeyed transform control and cached value differ')
+            default=current
+        if len(default)!=dim:raise ValueError('Invalid log default')
+        result={'times':times,'values':values,'default':default,'channel':channels[0]};self._log_cache[key]=result;return result
+
+    def _sample_transform(self,transform_id,time):
+        if not math.isfinite(time):raise ValueError('Invalid raw time')
+        if transform_id in self._operator_refs:raise ValueError('Transform has unsupported operator/constraint references: '+str(self._operator_refs[transform_id]))
+        result=[]
+        for field in ('position','orientation'):
+            log=self._log(transform_id,field);times=log['times'];values=log['values']
+            if not times:value=log['default'][:]
+            elif time<=times[0]:value=values[0][:]
+            elif time>=times[-1]:value=values[-1][:]
+            else:
+                i=bisect.bisect_right(times,time)-1;alpha=(time-times[i])/(times[i+1]-times[i])
+                value=[(1-alpha)*x+alpha*y for x,y in zip(values[i],values[i+1])] if field=='position' else qslerp(values[i],values[i+1],alpha)
+            result.append(qnorm(value) if field=='orientation' else value)
+        return tuple(result)
+
+    def _validate_transform_timeframes(self, transform_ids):
+        frames=set();shots=set()
+        for transform_id in transform_ids:
+            for field in ('position','orientation'):
+                for channel in self._channels.get((transform_id,field),[]):
+                    entries=self._channel_frames.get(channel['id'],set())
+                    if len(entries)!=1:raise ValueError('Missing or ambiguous channel clip timing: '+str(channel['id']))
+                    clip_id,shot,start,offset,scale=next(iter(entries))
+                    frames.add((start,offset,scale));shots.add(shot)
+        if len(shots)>1:raise ValueError('Transform channels belong to different shots; explicit time mapping is required')
+        if len(frames)>1:raise ValueError('Transform channels have different clip timeframes; raw times are not directly comparable')
+        if not frames:return None
+        start,offset,scale=next(iter(frames))
+        return {'start':start,'offset':offset,'scale':scale,'shot_id':next(iter(shots))}
+
+    def _dag_transforms(self,dag_id):
+        node=self.nodes.get(dag_id)
+        if not node or node['type'] not in ('DmeDag','DmeGameModel','DmeCamera','DmeGamePointLight','DmeGameParticleSystem'):
+            raise ValueError('Expected a supported DAG object UUID')
+        if dag_id not in self._world_chain:
+            info=dm.inspect_dag_hierarchy(self.text,node['type'],node['name'],object_id=dag_id)
+            chain=info['chain_object_to_root']
+            if any(not item.get('transform_id') for item in chain):raise ValueError('Missing transform in DAG parent chain')
+            self._world_chain[dag_id]=[item['transform_id'] for item in reversed(chain)]
+        return self._world_chain[dag_id]
+
+    def validate_compatible_timeframes(self,dag_ids):
+        if not dag_ids:raise ValueError('Provide DAG IDs')
+        transform_ids=[]
+        for identifier in dag_ids:transform_ids.extend(self._dag_transforms(identifier))
+        timing=self._validate_transform_timeframes(transform_ids)
+        return {'channel_timeframe':timing,'raw_time_comparable':True,'scope':'all supplied DAG chains'}
+
+    def sample_local(self,bone,time):
+        transform=self.bones[self.resolve_bone(bone)]['transform_id']
+        self._validate_transform_timeframes([transform])
+        return self._sample_transform(transform,time)
+    def sample_model_local(self,bone,time):
+        """Bone world within model coordinates; excludes model/root DAG transform."""
+        current=self.resolve_bone(bone);chain=[]
+        while current is not None:chain.append(current);current=self.bones[current]['parent']
+        self._validate_transform_timeframes([self.bones[x]['transform_id'] for x in chain])
+        result=([0.,0.,0.],[0.,0.,0.,1.])
+        for identifier in reversed(chain):result=compose(result,self.sample_local(identifier,time))
+        return result
+
+    def sample_model_parent(self,bone,time):
+        current=self.resolve_bone(bone);chain=[]
+        while current is not None:chain.append(current);current=self.bones[current]['parent']
+        self._validate_transform_timeframes([self.model_transform_id]+[self.bones[x]['transform_id'] for x in chain])
+        return compose(self._sample_transform(self.model_transform_id,time),self.sample_model_local(bone,time))
+
+    def sample_dag_world(self,dag_id,time):
+        transforms=self._dag_transforms(dag_id)
+        self._validate_transform_timeframes(transforms)
+        result=([0.,0.,0.],[0.,0.,0.,1.])
+        for transform in transforms:result=compose(result,self._sample_transform(transform,time))
+        return result
+    def sample_world(self,bone,time):return self.sample_dag_world(self.resolve_bone(bone),time)
+
+    def channel_keys(self,bone,field):
+        if field not in ('position','orientation'):raise ValueError('Unsupported bone channel')
+        info=self.bones[self.resolve_bone(bone)];log=self._log(info['transform_id'],field)
+        return list(zip(log['times'],[v[:] for v in log['values']]))
+
+    def write_channels(self,baked):
+        """Replace selected key intervals; None leaves that entire channel untouched."""
+        if not isinstance(baked,dict) or not baked:raise ValueError('No baked bone samples')
+        replacements=[];reports=[];seen=set()
+        for selector,samples in baked.items():
+            bone_id=self.resolve_bone(selector)
+            if bone_id in seen:raise ValueError('Bone specified more than once')
+            seen.add(bone_id);bone=self.bones[bone_id]
+            if not isinstance(samples,list) or not samples or len(samples)>4096:raise ValueError('Invalid bake sample count')
+            times=[x[0] for x in samples]
+            if any(not isinstance(t,(int,float)) or isinstance(t,bool) or not math.isfinite(t) or abs(t)>86400 for t in times):raise ValueError('Invalid bake time')
+            ticks=[round(t*10000) for t in times]
+            if any(a>=b for a,b in zip(ticks,ticks[1:])):raise ValueError('Bake times must strictly increase at DMX 0.0001s precision')
+            for field,index in [('position',1),('orientation',2)]:
+                values=[row[index] for row in samples]
+                if all(v is None for v in values):continue
+                if any(v is None for v in values):raise ValueError('Cannot mix None and values for a single channel')
+                log=self._log(bone['transform_id'],field);channel=log['channel']
+                if not channel:raise ValueError('Cannot bake: bone lacks '+field+' channel: '+bone['name'])
+                ch=channel['block'];kind='vector3' if field=='position' else 'quaternion';dim=3 if field=='position' else 4
+                rendered=[]
+                for value in values:
+                    if len(value)!=dim or any(not isinstance(x,(float,int)) or isinstance(x,bool) or not math.isfinite(x) or abs(x)>1e7 for x in value):raise ValueError('Invalid baked transform value')
+                    if field=='orientation' and abs(sum(x*x for x in value)-1)>.001:raise ValueError('Baked quaternion must be normalized')
+                    rendered.append(' '.join(format(x,'.9g') for x in value))
+                tm,oldtimes=_array(ch,'times','time_array');vm,oldvalues=_array(ch,'values',kind+'_array')
+                pairs=[(float(t),v) for t,v in zip(oldtimes,oldvalues) if round(float(t)*10000)<ticks[0] or round(float(t)*10000)>ticks[-1]]
+                pairs.extend(zip(times,rendered));pairs.sort(key=lambda item:item[0])
+                edits=[(tm.start(1),tm.end(1),'\n'+',\n'.join('"'+format(t,'.6f')+'"' for t,_ in pairs)+'\n'),
+                       (vm.start(1),vm.end(1),'\n'+',\n'.join('"'+v+'"' for _,v in pairs)+'\n')]
+                for a,b,value in sorted(edits,reverse=True):ch=ch[:a]+value+ch[b:]
+                replacements.append((channel['start'],channel['end'],ch))
+                reports.append({'bone':bone['name'],'bone_id':bone_id,'channel_id':channel['id'],'field':field,'baked_keys':len(times),'outside_keys_preserved':len(pairs)-len(times)})
+        if not replacements:raise ValueError('No channels selected for baking')
+        text=self.text
+        for a,b,ch in sorted(replacements,reverse=True):text=text[:a]+ch+text[b:]
+        return text,{'channels':reports,'sampling':'linear vector and shortest-path quaternion slerp; not engine evaluation','boundary_interpolation_may_change':True,'procedural_engine_effects_evaluated':False}

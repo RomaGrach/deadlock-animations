@@ -1,0 +1,239 @@
+"""Reference-pose-aware rotation retargeting for saved S2FM skeletons.
+
+References are verified VMDL bind poses or explicit caller-selected sampled poses.
+This transfers sampled rotations, not contacts or IK.
+"""
+import math
+import re
+
+MAX_SAMPLES = 1000
+MAX_BONES = 300
+
+
+def _q(q):
+    if len(q) != 4 or any(not math.isfinite(float(x)) for x in q):
+        raise ValueError('Invalid quaternion')
+    length = math.sqrt(sum(float(x) ** 2 for x in q))
+    if length < 1e-12:
+        raise ValueError('Zero quaternion')
+    return tuple(float(x) / length for x in q)
+
+
+def _mul(a, b):
+    x, y, z, w = a; X, Y, Z, W = b
+    return _q((w*X+x*W+y*Z-z*Y, w*Y-x*Z+y*W+z*X,
+               w*Z+x*Y-y*X+z*W, w*W-x*X-y*Y-z*Z))
+
+
+def _inv(q):
+    x, y, z, w = _q(q)
+    return (-x, -y, -z, w)
+
+
+def _rotate(q, v):
+    # Unit quaternion rotation, preserving vector magnitude.
+    x, y, z, w = _q(q); a, b, c = (float(k) for k in v)
+    tx, ty, tz = 2*(y*c-z*b), 2*(z*a-x*c), 2*(x*b-y*a)
+    return (a+w*tx+y*tz-z*ty, b+w*ty+z*tx-x*tz, c+w*tz+x*ty-y*tx)
+
+
+def _add(a, b): return tuple(x+y for x, y in zip(a,b))
+def _sub(a, b): return tuple(x-y for x, y in zip(a,b))
+
+
+def _normal(name):
+    name = str(name).strip()
+    wrapped = re.fullmatch(r'bone\s+\d+\s+\((.*?)\)', name, re.I)
+    if wrapped: name = wrapped.group(1)
+    return re.sub(r'[^a-z0-9]+', '_', name.casefold()).strip('_')
+
+
+def _humanoid(name):
+    return bool(re.fullmatch(r'(?:pelvis|spine_\d+|neck_\d+|head|clavicle_[lr]|arm_(?:upper|lower)_[lr]|hand_[lr]|leg_(?:upper|lower)_[lr]|ankle_[lr]|foot_[lr]|toe_[lr])', name))
+
+
+def _ancestor(bones, ancestor, child):
+    seen = set()
+    while child in bones:
+        if child in seen: raise ValueError('Skeleton hierarchy contains a cycle')
+        seen.add(child)
+        child = bones[child].get('parent')
+        if child == ancestor: return True
+    return False
+
+
+def _mapping(source, target, mapping):
+    src, dst = source.bones, target.bones
+    if mapping is None:
+        a, b = {}, {}
+        for identifier, bone in src.items():
+            name = _normal(bone['name'])
+            if _humanoid(name): a.setdefault(name, []).append(identifier)
+        for identifier, bone in dst.items():
+            name = _normal(bone['name'])
+            if _humanoid(name): b.setdefault(name, []).append(identifier)
+        common = sorted(set(a) & set(b))
+        ambiguous = [n for n in common if len(a[n]) != 1 or len(b[n]) != 1]
+        if ambiguous: raise ValueError('Ambiguous normalized bone mapping: ' + ', '.join(ambiguous))
+        pairs = {a[n][0]: b[n][0] for n in common}
+    else:
+        if not isinstance(mapping, dict) or not mapping:
+            raise ValueError('mapping must be a nonempty source-to-target dictionary')
+        pairs = {}
+        for sk, tk in mapping.items():
+            si = source.resolve_bone(sk); ti = target.resolve_bone(tk)
+            if si in pairs: raise ValueError('Source bone mapped more than once')
+            pairs[si] = ti
+        ambiguous = []
+    if not pairs: raise ValueError('No compatible bones to retarget')
+    if len(pairs) > MAX_BONES or len(set(pairs.values())) != len(pairs):
+        raise ValueError('Mapping too large or maps multiple source bones to one target bone')
+    for sa, ta in pairs.items():
+        for sb, tb in pairs.items():
+            if sa != sb and _ancestor(src, sa, sb) != _ancestor(dst, ta, tb):
+                raise ValueError('Mapped bones have incompatible ancestor relationships: %s / %s' % (src[sa]['name'], src[sb]['name']))
+    return pairs, ambiguous
+
+
+
+def _bind_references(scene, time, identifiers):
+    """Decode exact model bind locals, verify DMX hierarchy, then compose FK."""
+    import scene_authoring as dm
+    import rig_bindpose
+    _, _, model = dm.one(scene.text, 'DmeGameModel', scene.model_id)
+    resource = dm.attr(model, 'modelName')
+    if not resource:
+        raise ValueError('Model resource is missing for bind reference')
+    data = rig_bindpose.load_bindpose(resource)
+    reference = data['bones']
+    names = [b['name'] for b in scene.bones.values()]
+    if len(set(names)) != len(names) or set(names) != set(reference):
+        raise ValueError('DMX and model bind bone names do not match uniquely')
+    for bone in scene.bones.values():
+        parent = scene.bones.get(bone.get('parent'))
+        expected = parent['name'] if parent else None
+        record = reference[bone['name']]
+        if record['parent_name'] != expected or record['index'] != bone['index']:
+            raise ValueError('DMX and model bind hierarchy/index differ at ' + bone['name'])
+    cache = {}
+    def compose(bone_id):
+        if bone_id in cache: return cache[bone_id]
+        bone = scene.bones[bone_id]; ref = reference[bone['name']]
+        parent = bone.get('parent')
+        if parent in scene.bones:
+            pp,pq,scale = compose(parent)
+        else:
+            pp = (0.0,0.0,0.0); pq = (0.0,0.0,0.0,1.0); scale = 1.0
+        position = tuple(scale*x for x in ref['position'])
+        value = (_add(pp,_rotate(pq,position)),_mul(pq,_q(ref['quaternion'])),scale*ref['scale'])
+        cache[bone_id] = value
+        return value
+    return {i:compose(i)[:2] for i in identifiers}, {'resource':resource,
+            'bone_count':data['bone_count'],'provenance':data.get('provenance'),
+            'reference_kind':data['reference_kind'],
+            'max_uniform_scale_deviation':data.get('max_uniform_scale_deviation')}
+
+def retarget(text, source_model, target_model, start, end, sample_rate,
+             source_reference_time=None, target_reference_time=None, mapping=None,
+             root_translation_scale=None, reference_mode="bind"):
+    """Retarget sampled model-space pose deltas onto target local rotations.
+
+    Times are raw DMX seconds. Source and target reference frames should be
+    corresponding neutral poses chosen by the caller when reference_mode=sampled.
+    Bind mode decodes VMDL parent-local poses and verifies the DMX hierarchy.
+    Explicit mappings map source names/IDs to target names/IDs; auto-mapping is
+    restricted to matching, unambiguous core humanoid names. Returns (text, report).
+    """
+    from skeleton_pose import SkeletonScene
+    nums = (start, end, sample_rate)
+    if any(not isinstance(x, (int,float)) or isinstance(x,bool) or not math.isfinite(x) for x in nums):
+        raise ValueError('Times and sample rate must be finite numbers')
+    if reference_mode not in ('bind', 'sampled'):
+        raise ValueError('reference_mode must be bind or sampled')
+    refs = (source_reference_time, target_reference_time)
+    if reference_mode == 'sampled' and any(not isinstance(x,(int,float)) or isinstance(x,bool) or not math.isfinite(x) for x in refs):
+        raise ValueError('Sampled reference requires explicit finite source and target reference times')
+    if reference_mode == 'bind' and any(x is not None for x in refs):
+        raise ValueError('Reference times apply only to sampled reference mode')
+    if end <= start or not 1 <= sample_rate <= 120:
+        raise ValueError('Require end > start and sample_rate between 1 and 120')
+    n = int(math.ceil((end-start)*sample_rate)) + 1
+    if n > MAX_SAMPLES: raise ValueError('Retarget exceeds 1000 samples')
+    if root_translation_scale is not None:
+        if isinstance(root_translation_scale,bool) or not isinstance(root_translation_scale,(int,float)) or not math.isfinite(root_translation_scale) or not 0 <= root_translation_scale <= 100:
+            raise ValueError('root_translation_scale must be finite and within 0..100')
+    src = SkeletonScene(text, source_model); dst = SkeletonScene(text, target_model)
+    pairs, ambiguous = _mapping(src, dst, mapping)
+    # Raw channel timestamps are only comparable across equivalent clip timeframes.
+    source_frame = src._validate_transform_timeframes([b['transform_id'] for b in src.bones.values()])
+    target_frame = dst._validate_transform_timeframes([b['transform_id'] for b in dst.bones.values()])
+    if source_frame is None or target_frame is None:
+        raise ValueError('Both skeletons require identifiable channel clip timeframes')
+    if source_frame != target_frame:
+        raise ValueError('Source and target channel clip timeframes differ; raw times are not directly comparable')
+    if set(src.bones) & set(dst.bones):
+        raise ValueError('Source and target must be distinct skeletons')
+    by_target = {t:s for s,t in pairs.items()}
+    anchors = [s for s in pairs if not any(_ancestor(src.bones, other, s) for other in pairs if other != s)]
+    if len(anchors) != 1:
+        raise ValueError('Mapping must have exactly one common ancestor anchor')
+    anchor = anchors[0]; target_anchor = pairs[anchor]
+    if reference_mode == 'bind':
+        source_ref, source_bind = _bind_references(src,start,pairs)
+        target_ref, target_bind = _bind_references(dst,start,by_target)
+    else:
+        source_ref = {s: src.sample_model_local(s, source_reference_time) for s in pairs}
+        target_ref = {t: dst.sample_model_local(t, target_reference_time) for t in by_target}
+        source_bind = target_bind = None
+    basis = _mul(_q(target_ref[target_anchor][1]), _inv(source_ref[anchor][1]))
+    inverse_basis = _inv(basis)
+    times = [start + (end-start)*i/(n-1) for i in range(n)]
+    edits = {t: [] for t in by_target}
+    for time in times:
+        cache = {}
+        def desired(bone):
+            if bone in cache: return cache[bone]
+            local_p, local_q = dst.sample_local(bone,time)
+            parent = dst.bones[bone].get('parent')
+            if parent in dst.bones:
+                parent_p,parent_q = desired(parent)
+            else:
+                # Bone-chain roots are relative to the model, not the scene.
+                parent_p = (0.0,0.0,0.0)
+                parent_q = (0.0,0.0,0.0,1.0)
+            if bone in by_target:
+                s = by_target[bone]
+                swp,swq = src.sample_model_local(s,time)
+                delta = _mul(_q(swq), _inv(source_ref[s][1]))
+                world_q = _mul(_mul(_mul(basis,delta),inverse_basis), _q(target_ref[bone][1]))
+                local_out_q = _mul(_inv(parent_q),world_q)
+                local_out_p = None
+                if s == anchor and root_translation_scale is not None:
+                    delta_p = _rotate(basis,_sub(swp,source_ref[s][0]))
+                    original_p,_ = dst.sample_model_local(bone,time)
+                    world_p = _add(original_p, tuple(v*root_translation_scale for v in delta_p))
+                    local_out_p = _rotate(_inv(parent_q),_sub(world_p,parent_p))
+                    local_p = local_out_p
+                edits[bone].append((time,local_out_p,local_out_q))
+                current_q = world_q
+            else:
+                current_q = _mul(parent_q,_q(local_q))
+            current_p = _add(parent_p,_rotate(parent_q,local_p))
+            cache[bone] = (current_p,current_q)
+            return cache[bone]
+        for bone in by_target: desired(bone)
+    changed, write_report = dst.write_channels(edits)
+    return changed, {'reference_kind':('VMDL m_modelSkeleton bind pose' if reference_mode == 'bind' else 'explicit_sampled_poses_not_verified_bind'),
+        'source_bind':source_bind,'target_bind':target_bind,
+        'source_reference_time':source_reference_time,'target_reference_time':target_reference_time,
+        'source':source_model,'target':target_model,'start':start,'end':end,'samples':len(times),
+        'source_timeframe':source_frame,'target_timeframe':target_frame,
+        'space':'model-local bone hierarchy; model and scene transforms excluded',
+        'anchor':{'source':src.bones[anchor]['name'],'target':dst.bones[target_anchor]['name']},
+        'mapping':[{'source':src.bones[s]['name'],'source_id':s,'target':dst.bones[t]['name'],'target_id':t} for s,t in pairs.items()],
+        'unmapped_source':[b['name'] for i,b in src.bones.items() if i not in pairs],
+        'unmapped_target':[b['name'] for i,b in dst.bones.items() if i not in by_target],
+        'ambiguous':ambiguous,'root_translation_scale':root_translation_scale,
+        'preserves_target_position_channels':root_translation_scale is None,
+        'interpolation_note':'Linear/SLERP sampling is not live engine evaluation; baked boundary interpolation may change. Direct constraint drivers are rejected, but indirect/procedural effects, IK and contacts are not evaluated. No visual proof.',
+        'write':write_report}

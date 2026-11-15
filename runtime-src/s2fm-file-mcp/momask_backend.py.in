@@ -1,0 +1,74 @@
+"""Demand-only MoMask jobs through the personal resource desk, with fixed paths."""
+import hashlib,json,math,re,sys,uuid
+from pathlib import Path
+
+HERE=Path(__file__).resolve().parent
+INSTALL=HERE.parent/'motion-generation'/'momask-local'
+PYTHON=INSTALL/'.venv'/'Scripts'/'python.exe'
+RUNNER=INSTALL/'generate.py'
+OUTPUTS=INSTALL/'outputs'
+GENERATED=HERE/'creative'/'generated_motions'
+
+def status():
+    manifest=INSTALL/'installation_manifest.json'
+    value=json.loads(manifest.read_text(encoding='utf8')) if manifest.is_file() else None
+    return {'installed':bool(value and PYTHON.is_file() and RUNNER.is_file()),
+        'installation':str(INSTALL),'manifest':value,'model_loaded':False,'gpu_started':False,
+        'native_fps':20,'minimum_seconds':2,'maximum_seconds':9.8,'duration_step_seconds':.2,
+        'note':'Reads installation records only; this call does not validate a new runtime generation.'}
+
+def checked_request(owner,prompt,seconds,seed,generation_id=None):
+    if not isinstance(owner,str) or str(uuid.UUID(owner))!=owner:raise ValueError('Use the exact canonical owner UUID')
+    if not isinstance(prompt,str) or not prompt.strip() or len(prompt)>1000:raise ValueError('Provide a prompt of 1..1000 characters')
+    if isinstance(seconds,bool) or not isinstance(seconds,(float,int)) or not math.isfinite(seconds) or not 2<=seconds<=9.8 or abs(seconds*5-round(seconds*5))>1e-7:
+        raise ValueError('Duration must be 2..9.8 seconds, in 0.2-second steps')
+    if type(seed) is not int or not 0<=seed<=2147483647:raise ValueError('Seed must be an integer 0..2147483647')
+    name=generation_id or 'motion_'+uuid.uuid4().hex[:16]
+    if not isinstance(name,str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,80}',name):raise ValueError('Use a new ASCII generation ID')
+    return owner,prompt.strip(),float(seconds),seed,name
+
+def generate(owner,prompt,seconds=4,seed=10107,generation_id=None):
+    owner,prompt,seconds,seed,name=checked_request(owner,prompt,seconds,seed,generation_id)
+    if not status()['installed']:raise ValueError('MoMask installation is incomplete; inspect get_momask_status')
+    GENERATED.mkdir(parents=True,exist_ok=True)
+    receipt_path=GENERATED/(name+'_request.json')
+    request={'owner':owner,'prompt':prompt,'seconds':seconds,'seed':seed,'generation_id':name}
+    if receipt_path.exists():
+        old=json.loads(receipt_path.read_text())
+        if old!=request:raise ValueError('Generation ID already belongs to a different request')
+    else:
+        with receipt_path.open('x',encoding='utf8') as f:json.dump(request,f,ensure_ascii=False,indent=2)
+    sys.path.insert(0,str(Path(r'@DESK@')))
+    from client import Client
+    client=Client()
+    specification={'owner':owner,'key':'momask-'+name,'title':'MoMask · text to skeletal motion',
+        'kind':'command','profile':'cuda','ram_mib':6144,'commit_mib':10240,'vram_mib':6144,
+        'cpu_percent':40,'expected_seconds':600,
+        'command':[str(PYTHON),'-X','utf8',str(RUNNER),'--prompt',prompt,'--seconds',str(seconds),
+                   '--seed',str(seed),'--device','cuda:0','--output-name',name],
+        'cwd':str(INSTALL)}
+    receipt=client.submit(specification)
+    job_id=receipt['job']['id']
+    result=client.wait(job_id,seconds=1800,until='terminal')
+    job=result.get('job',{})
+    if job.get('state')!='succeeded':
+        return {'complete':False,'generation_id':name,'resource_job_id':job_id,'job_state':job.get('state'),
+                'timed_out':result.get('timed_out',False),'result':job.get('result'),
+                'note':'A queued/running job is not a completed motion; resume by using the same generation ID.'}
+    directory=(OUTPUTS/name).resolve()
+    if not directory.is_relative_to(OUTPUTS.resolve()):raise ValueError('Output escaped the fixed generator root')
+    manifest=json.loads((directory/'generation_manifest.json').read_text(encoding='utf8'))
+    source=directory/'motion.json';raw=source.read_bytes()
+    if len(raw)>32*1024*1024 or hashlib.sha256(raw).hexdigest()!=manifest['normalized_sha256']:raise ValueError('Generated JSON failed integrity validation')
+    from motion_import import _motion
+    motion=json.loads(raw);_motion(motion)
+    target=GENERATED/(name+'.json')
+    if target.exists():
+        if target.read_bytes()!=raw:raise ValueError('Will not overwrite a different generated motion')
+    else:
+        with target.open('xb') as f:f.write(raw)
+    return {'complete':True,'generation_id':name,'resource_job_id':job_id,'job_state':'succeeded',
+        'motion_json':str(target),'bvh':str(directory/'motion.bvh'),'source_directory':str(directory),
+        'motion_sha256':manifest['normalized_sha256'],'fps':20,'seconds':seconds,
+        'manifest':manifest,'render_verified':False,
+        'note':'Recorded successful local model inference and validated skeletal file; semantics, contacts and hero appearance need a real render.'}

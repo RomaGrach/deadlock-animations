@@ -1,0 +1,146 @@
+"""Read-only, bounded access to Source 2 VPK resources through ValveResourceFormat CLI."""
+from pathlib import Path, PurePosixPath
+import re
+import subprocess
+import tempfile
+import zlib
+
+DEFAULT_VPK = Path(r'@SDK@\game\citadel\pak01_dir.vpk')
+ORIGINAL_GAME_VPK = Path(r'@GAME_VPK@')
+DEFAULT_VRF = Path(__file__).resolve().parent / 'tools' / 'vrf20' / 'Source2Viewer-CLI.exe'
+LINE = re.compile(r'^(models/(?:heroes|heroes_staging|heroes_wip)/[^\s]+\.vmdl_c) CRC:([0-9a-fA-F]+) size:(\d+)\s*$')
+
+def validate_resource(path):
+    if not isinstance(path, str) or not re.fullmatch(r'models/(?:heroes|heroes_staging|heroes_wip)/[A-Za-z0-9_./+\-]+\.vmdl_c', path):
+        raise ValueError('Expected a compiled hero model resource path')
+    if any(part in ('.', '..', '') for part in path.split('/')):
+        raise ValueError('Invalid resource path')
+    return path
+
+def _run(args, timeout=120):
+    proc = subprocess.run([str(x) for x in args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+    out = proc.stdout.decode('utf-8', errors='replace')
+    if proc.returncode:
+        raise RuntimeError('VRF failed (%s): %s' % (proc.returncode, proc.stderr.decode('utf-8', errors='replace')[-2000:]))
+    return out
+
+def list_models(vpk=DEFAULT_VPK, vrf=DEFAULT_VRF, include_addons=True):
+    vpk, vrf = Path(vpk).absolute(), Path(vrf).absolute()
+    if not vpk.is_file() or not vrf.is_file():
+        raise FileNotFoundError("VPK or VRF CLI not found")
+    if not vpk.name.lower().endswith('_dir.vpk'):
+        raise ValueError('Expected VPK directory file')
+    results = []
+    archives = [vpk]
+    addons = vpk.parent / 'addons'
+    if include_addons and addons.is_dir():
+        archives.extend(sorted(addons.glob('*_dir.vpk')))
+    for archive in archives:
+        out = _run([vrf, '-i', archive, '-l', '-e', 'vmdl_c'])
+        for line in out.splitlines():
+            match = LINE.match(line.strip())
+            if match:
+                path, crc, size = match.groups()
+                validate_resource(path)
+                results.append({'resource': path, 'model': path[:-2], 'crc32': crc[-8:].lower(), 'size': int(size), 'vpk': str(archive)})
+    return results
+
+def extract_model(resource, destination, vpk=DEFAULT_VPK, vrf=DEFAULT_VRF):
+    resource = validate_resource(resource)
+    # Exact membership prevents the CLI path filter from selecting an unintended entry.
+    entries = {item['resource']: item for item in list_models(vpk, vrf, include_addons=False)}
+    if resource not in entries:
+        raise ValueError('Model not found in VPK')
+    destination = Path(destination).resolve()
+    if destination.exists():
+        raise ValueError('Destination already exists')
+    _run([vrf, '-i', vpk, '-f', resource, '-o', destination])
+    if not destination.is_file() or destination.stat().st_size != entries[resource]['size']:
+        raise RuntimeError('VRF did not extract the exact resource')
+    crc = 0
+    with destination.open('rb') as file:
+        for chunk in iter(lambda: file.read(1024 * 1024), b''):
+            crc = zlib.crc32(chunk, crc)
+    if format(crc & 0xffffffff, '08x') != entries[resource]['crc32']:
+        raise RuntimeError('Extracted model CRC does not match VPK manifest')
+    return dict(entries[resource], crc_verified=True)
+
+def block_lines(model, block, vrf=DEFAULT_VRF, timeout=120):
+    if block not in ('DATA', 'ASEQ', 'ANIM'):
+        raise ValueError('Unsupported block')
+    # Streaming avoids storing ANIM dumps, which can exceed tens of MB per hero.
+    with tempfile.TemporaryFile() as errors:
+        p = subprocess.Popen([str(vrf), '-i', str(model), '-b', block], stdout=subprocess.PIPE, stderr=errors)
+        try:
+            # A timer kills a hung decoder without polling or retaining output.
+            import threading
+            timer = threading.Timer(timeout, p.kill)
+            timer.start()
+            try:
+                for raw in p.stdout:
+                    yield raw.decode('utf-8', errors='replace').rstrip('\r\n')
+                rc = p.wait()
+            finally:
+                timer.cancel()
+            if rc:
+                errors.seek(0)
+                raise RuntimeError('VRF block %s failed (%s): %s' % (block, rc, errors.read()[-2000:].decode('utf-8', errors='replace')))
+        finally:
+            if p.poll() is None:
+                p.kill(); p.wait()
+            p.stdout.close()
+
+
+
+
+def decoder_version(vrf=DEFAULT_VRF):
+    return _run([vrf, '--version']).splitlines()[0].strip()
+
+# Shared resource manifest index: VPK entries only, not proof of runtime loading.
+RESOURCE_EXTENSIONS = {
+    'model': ('vmdl_c',),
+    'particle': ('vpcf_c',),
+    'material': ('vmat_c',),
+    'sound': ('vsnd_c', 'vsndevts_c'),
+    'animation': ('vanim_c', 'vagrp_c', 'vseq_c', 'vnmclip_c', 'vnmgraph_c', 'vnmskel_c', 'animgraph_c'),
+}
+RESOURCE_LINE = re.compile(r'^(.+?) CRC:([0-9a-fA-F]+) size:(\d+)\s*$')
+
+def archives(vpk=DEFAULT_VPK):
+    main=Path(vpk).absolute()
+    if not main.is_file() or not main.name.lower().endswith('_dir.vpk'):
+        raise ValueError('Expected an existing VPK directory file')
+    found=[main]
+    addon_dir=main.parent/'addons'
+    if addon_dir.is_dir():found.extend(sorted(addon_dir.glob('*_dir.vpk')))
+    return found
+
+def iter_manifest(vpk, vrf=DEFAULT_VRF, timeout=180):
+    """Stream selected compiled entries from one archive, without retaining the dump."""
+    import threading
+    extensions=','.join(ext for group in RESOURCE_EXTENSIONS.values() for ext in group)
+    with tempfile.TemporaryFile() as errors:
+        p=subprocess.Popen([str(vrf),'-i',str(vpk),'-l','-e',extensions],stdout=subprocess.PIPE,stderr=errors)
+        timer=threading.Timer(timeout,p.kill);timer.start()
+        try:
+            for raw in p.stdout:
+                if len(raw)>16384:raise RuntimeError('Oversized manifest entry')
+                line=raw.decode('utf-8',errors='replace').strip()
+                match=RESOURCE_LINE.fullmatch(line)
+                if not match:continue
+                path,crc,size=match.groups()
+                if '\\' in path or path.startswith('/') or any(x in ('','.','..') for x in path.split('/')):
+                    raise ValueError('Invalid resource path in VPK manifest')
+                extension=path.rsplit('.',1)[-1].lower()
+                kind=next((name for name,exts in RESOURCE_EXTENSIONS.items() if extension in exts),None)
+                if kind:
+                    yield {'kind':kind,'resource':path,'asset':path[:-2] if path.endswith('_c') else path,
+                           'crc32':crc[-8:].lower(),'size':int(size),'vpk':str(Path(vpk).absolute())}
+            code=p.wait()
+            if code:
+                errors.seek(0)
+                raise RuntimeError('VRF manifest failed (%s): %s' % (code,errors.read()[-2000:].decode('utf-8',errors='replace')))
+        finally:
+            timer.cancel()
+            if p.poll() is None:p.kill();p.wait()
+            p.stdout.close()

@@ -1,0 +1,18 @@
+{
+  "runtime_root": "D:/DeadlockRuntime",
+  "sdk_root": "D:/DeadlockSDK",
+  "project_root": "D:/DeadlockProjects",
+  "python312_home": "C:/Python312",
+  "python38_home": "C:/Python38",
+  "ffmpeg": "D:/Tools/ffmpeg/bin/ffmpeg.exe",
+  "ffprobe": "D:/Tools/ffmpeg/bin/ffprobe.exe",
+  "game": "D:/SteamLibrary/steamapps/common/Deadlock/game/bin/win64/deadlock.exe",
+  "source": "D:/Tools/deadlock-dolly/source",
+  "bundle": "D:/Tools/deadlock-dolly/portable",
+  "virtual_desktop": "D:/Tools/VirtualDesktop11.exe",
+  "python_deps": "D:/Tools/dolly-python-deps",
+  "dolly_tag": "v0.7.22-beta",
+  "source_tag": "v0.7.22-beta",
+  "bundle_tag": "v0.7.22-beta",
+  "resource_desk": "D:/DeadlockRuntime/resource-desk"
+}

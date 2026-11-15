@@ -1,0 +1,242 @@
+{
+  "date": "2026-11-16",
+  "bridge_version": "0.5.0",
+  "note": "Relocatable source templates, not installed binaries. Source hashes are provenance, not proof of a new machine run.",
+  "files": [
+    {
+      "file": "s2fm-file-mcp/api_errors.py",
+      "source_sha256": "81cb848c6732e1b41f3350869f95fa5b0d5bc354c2137d19a7fdc64e8e76811d",
+      "template_sha256": "81cb848c6732e1b41f3350869f95fa5b0d5bc354c2137d19a7fdc64e8e76811d"
+    },
+    {
+      "file": "s2fm-file-mcp/asset_catalog.py",
+      "source_sha256": "ac89ec8f0da4c972a4b188a921058291d732fb852db75593f301e529a8ac5f32",
+      "template_sha256": "badc95ad082e34af3bdb14f9385daeea5d3da079f168d9d9450da4317fc30349"
+    },
+    {
+      "file": "s2fm-file-mcp/call.py",
+      "source_sha256": "cae76dfd0ae7dcc1e3d7cdc9f6034e4b1761ae5aa87a65fa63a3e33525d5ba6d",
+      "template_sha256": "5c911c6bd82c8efa41daf14788a491f3b367b945e4c345855772bd12f41019bb"
+    },
+    {
+      "file": "s2fm-file-mcp/model_files.py",
+      "source_sha256": "a7d0a58ddb089b533286e78ba02a2788f6bf4686dbd57300f073b743d1deab42",
+      "template_sha256": "a7d0a58ddb089b533286e78ba02a2788f6bf4686dbd57300f073b743d1deab42"
+    },
+    {
+      "file": "s2fm-file-mcp/momask_backend.py",
+      "source_sha256": "00cca78bd458bfbd4da7cfbd30ba6f3940ccf338c8042f8fe5b5582f4943f3d0",
+      "template_sha256": "cce755a911a8c1271093b2448eb35d122d66c082c7878a693208bdc36745bfe3"
+    },
+    {
+      "file": "s2fm-file-mcp/motion_import.py",
+      "source_sha256": "60da7b767b71ecc1d716050af9202bc1e4464c25d48ac9896ab036a70dee7a8b",
+      "template_sha256": "176e41395070b65f5e3e3d9775c5cd2e6fb84182e3cdc6f1b2548c7a979632d6"
+    },
+    {
+      "file": "s2fm-file-mcp/native_client.py",
+      "source_sha256": "7179c98544f49d348890022170d7bc9e8eda19a7146cc9ec81d7c7e1e63699d6",
+      "template_sha256": "abd3dc7d9f3a72635eecbc4b3016e23faa7fce008f208fd2754a331185a263a2"
+    },
+    {
+      "file": "s2fm-file-mcp/native_tools.py",
+      "source_sha256": "006631e90dacfe5cea768fd4331e02186b93c82b19561428fb597cb2e4e64e96",
+      "template_sha256": "006631e90dacfe5cea768fd4331e02186b93c82b19561428fb597cb2e4e64e96"
+    },
+    {
+      "file": "s2fm-file-mcp/resource_tools.py",
+      "source_sha256": "79c82ff6c43d6016e88958640ada4e199230c98de5fcc31c4b880bf3ffc16b6e",
+      "template_sha256": "931e011eb46d25e667dd45ac8925a168e0eac9feebbf1091818aa2603cde2d5b"
+    },
+    {
+      "file": "s2fm-file-mcp/rig_attachment.py",
+      "source_sha256": "7ba55886210ecf7ce1bbe17ea229542d946a1190a9c4fbba7210e34318465dff",
+      "template_sha256": "13c502dcdbe43e537251af5428a114f633615644ce084e6c741d9951e672aae8"
+    },
+    {
+      "file": "s2fm-file-mcp/rig_bindpose.py",
+      "source_sha256": "acb954750cedf768dc549b3ab48b627da9d7daa66dc51fd36813974ec69eef22",
+      "template_sha256": "acb954750cedf768dc549b3ab48b627da9d7daa66dc51fd36813974ec69eef22"
+    },
+    {
+      "file": "s2fm-file-mcp/rig_bone_follow.py",
+      "source_sha256": "bfe0e06bf6083fa196f757a43c6e85ed89d766a6d4d3432257a34a5d67d5e05f",
+      "template_sha256": "46a7c48c13745310859c6040cb555c567ba4aebe583fbd2ae60cf044d31faa4d"
+    },
+    {
+      "file": "s2fm-file-mcp/rig_ik.py",
+      "source_sha256": "0f04373c1dba1fa073c0fe246c12e552b5009162ab7fbd150d89ae734070f971",
+      "template_sha256": "279e26ac4c850e95c1e8d6c93f6b39b16d45f933b9c7cf64c7fa44bbfaf2b991"
+    },
+    {
+      "file": "s2fm-file-mcp/rig_retarget.py",
+      "source_sha256": "d1fa79105388856d08446943c69ed1e43b032c202054fbc1cd756d629f82550e",
+      "template_sha256": "41c0acb56324cf6005076f1ae2e9d45ca508367367f13c9d294117b728a9f2a2"
+    },
+    {
+      "file": "s2fm-file-mcp/scene_authoring.py",
+      "source_sha256": "88a76cba9fc27de8268a277270cdd615cc3fc6949771c8b6addededda307c910",
+      "template_sha256": "f735ac30379b889ceb714552d32d483a2b7f920d4c412eb5c3e3339582ec3dd7"
+    },
+    {
+      "file": "s2fm-file-mcp/server.py",
+      "source_sha256": "e5db4dccb282027cb00edf7615e945811e2733a369ea54f76d9a54be6b972c02",
+      "template_sha256": "f0fd9514d92f878220a23abbd9fe9a83c5c61f551c4a113663992c815a3e0dd9"
+    },
+    {
+      "file": "s2fm-file-mcp/skeleton_pose.py",
+      "source_sha256": "a1c1890a8948fc20a599d08b8a848b8b2119e96aae2aa402ffda7190094ba6da",
+      "template_sha256": "13dcb8fc3e4252400216768933e3a09467988147558566542793e903c3c5cfcb"
+    },
+    {
+      "file": "s2fm-file-mcp/source2_assets.py",
+      "source_sha256": "db33708083eaf82626244ee88c7b6579bbd604bda8f949ff4140fb7262f6ee42",
+      "template_sha256": "487705c2432868dad2ccfdacd58502a1c4ea4f1b7c1866b9d864c82c49e27c03"
+    },
+    {
+      "file": "s2fm-file-mcp/tools_momask.py",
+      "source_sha256": "fb2065cd306de2d19e5e403e950848338a9bf7107399fd053ba99b173f8ab84c",
+      "template_sha256": "fb2065cd306de2d19e5e403e950848338a9bf7107399fd053ba99b173f8ab84c"
+    },
+    {
+      "file": "s2fm-file-mcp/tools_motion.py",
+      "source_sha256": "9ee7401e1a9f44079a83e215beb28282dbd94b55fe57f17280aaeec638bbcb50",
+      "template_sha256": "1cb3867a13740ff9ace7fe627538379eebefd664a4efed680b5c75b6104a2eb9"
+    },
+    {
+      "file": "s2fm-file-mcp/tools_rig.py",
+      "source_sha256": "83855b010c83d9ca26a1d2124acd18333eaa208149e1b337a3ca7e21a7b977d2",
+      "template_sha256": "83855b010c83d9ca26a1d2124acd18333eaa208149e1b337a3ca7e21a7b977d2"
+    },
+    {
+      "file": "s2fm-file-mcp/tools_v3.py",
+      "source_sha256": "98b7b819399ef9cf08dee186a8f6ce014fee4139a8a03010f07e191c325a8ffb",
+      "template_sha256": "f6cb50cceccf05c714c12aad27985e5bcde3024baf516a23cfd4f2c4e4bf3fb6"
+    },
+    {
+      "file": "s2fm-file-mcp/worker.py",
+      "source_sha256": "6e623d8023aa36c33361e1f46c516e039408168d0331b5be93a8b2b2f317d8d5",
+      "template_sha256": "cfad0cc9e15034ab8c73b2611c1bab55ed6ec13ced8a0a58b13b319d592057d1"
+    },
+    {
+      "file": "s2fm-file-mcp/worker_control.py",
+      "source_sha256": "1768c61a6a48d91ba6acacf49a1d76f2f2f206e8c6e960a924d710f8e1acada3",
+      "template_sha256": "2cd374b1f621984571c5b3ef75b266744e50c1f474e72e9958e3e8ffee56eeef"
+    },
+    {
+      "file": "s2fm-file-mcp/native/bridge.c",
+      "source_sha256": "ba88cc756d131365ea9ce22add2fd98868280e14ec1bb20346f4a8d012012ea5",
+      "template_sha256": "841fe746d20d5735f5019feed89ed9301b8f88530af47d43a497c1bbff388dde"
+    },
+    {
+      "file": "s2fm-file-mcp/native/bridge_inprocess.py",
+      "source_sha256": "fa0013b34aa3706135c3ad68dd27f77e8d1db6f9ad23d0edc5ee6daa2dd446eb",
+      "template_sha256": "4a81d4a39341dff38776a4b2f5d59a833bc3305aefd1ae490bb8d697108f0fcf"
+    },
+    {
+      "file": "s2fm-file-mcp/native/bridge_operations.py",
+      "source_sha256": "005d12120c28e4853ed41d4005fa607f675d859b6322b578fe43f476309bd9bc",
+      "template_sha256": "8c5e61a8ed6e9629f8f1d1898ff8406c200ec2ec8af3bccfa71397ca371c40c7"
+    },
+    {
+      "file": "s2fm-file-mcp/native/hero_operations.py",
+      "source_sha256": "e891370d4f5fa9a522e8b644a1004cd7e0c2d9f2e92c97c25b78f54deccb6e24",
+      "template_sha256": "f6caf353c859c7b1d05fd3c72db4e3c984556196ca3080cf38b696220d347cf4"
+    },
+    {
+      "file": "s2fm-file-mcp/native/s2fm_mcp.def",
+      "source_sha256": "6666d9297cd3b7a92eaa5e8f6ff0d08b73dd19f79c1f90a56f9ee30fb1ed9be7",
+      "template_sha256": "6666d9297cd3b7a92eaa5e8f6ff0d08b73dd19f79c1f90a56f9ee30fb1ed9be7"
+    },
+    {
+      "file": "s2fm-file-mcp/native/scene_operations.py",
+      "source_sha256": "bc8bffd1cb24b95b755b905478830bd68641ba8016f0308342320b8930584f4e",
+      "template_sha256": "854758f6b7a96e363f2073e86a49221619adf4ecd01357f45fd1858b8fbadd6c"
+    },
+    {
+      "file": "s2fm-file-mcp/native/script_operations.py",
+      "source_sha256": "b345141ac2483b853933e8425addc0387228547b70732014af3bfcd8c2010e88",
+      "template_sha256": "2c299bdf110906f52ed6c9b07699ac0c4e43e04d713c706a7687fab1a4ae6c28"
+    },
+    {
+      "file": "s2fm-file-mcp/requirements.txt",
+      "source_sha256": "b2a3a41cb92969a57ba10746218731ed453fe6528322ddda667df989ac494035",
+      "template_sha256": "b2a3a41cb92969a57ba10746218731ed453fe6528322ddda667df989ac494035"
+    },
+    {
+      "file": "s2fm-file-mcp/runtime38-requirements.txt",
+      "source_sha256": "eb0b0a0359d79f16080e1499163a60d5a60bb1362e528e5eea9f986e019358f4",
+      "template_sha256": "eb0b0a0359d79f16080e1499163a60d5a60bb1362e528e5eea9f986e019358f4"
+    },
+    {
+      "file": "resource-desk/client.py",
+      "source_sha256": "8a9a29858622957b4bca3f6111fadc3607af145d9ae96a1f6601c83fa699871b",
+      "template_sha256": "8a9a29858622957b4bca3f6111fadc3607af145d9ae96a1f6601c83fa699871b"
+    },
+    {
+      "file": "resource-desk/core.py",
+      "source_sha256": "0c6e4eeb787f95880e26558b96a1f9f3320f7aabca2f37b844afb3c0096b330b",
+      "template_sha256": "0c6e4eeb787f95880e26558b96a1f9f3320f7aabca2f37b844afb3c0096b330b"
+    },
+    {
+      "file": "resource-desk/desk.py",
+      "source_sha256": "191be391b08bdf064c417e895c82aa7858c39dbb131a476f69adad58647afdd7",
+      "template_sha256": "191be391b08bdf064c417e895c82aa7858c39dbb131a476f69adad58647afdd7"
+    },
+    {
+      "file": "resource-desk/panel.py",
+      "source_sha256": "a48ed8d42003a054d89c366aba0bcc44a24b59c1b6d46451d89e75755b2551db",
+      "template_sha256": "a48ed8d42003a054d89c366aba0bcc44a24b59c1b6d46451d89e75755b2551db"
+    },
+    {
+      "file": "resource-desk/panel.html",
+      "source_sha256": "c9edc96773d23da42c682883aaec827b8a283ba0693edd74799ee04e00bdadf5",
+      "template_sha256": "bc81f9f5fbd72987ae37d7cbb731f042ac0a4b43c89b0f5a84d528a3411ed631"
+    },
+    {
+      "file": "resource-desk/service.py",
+      "source_sha256": "24a5d76e536bd600ddc3486b6c5c34c071cd494ab6a1f0be6524fa8303603e71",
+      "template_sha256": "24a5d76e536bd600ddc3486b6c5c34c071cd494ab6a1f0be6524fa8303603e71"
+    },
+    {
+      "file": "resource-desk/telemetry.py",
+      "source_sha256": "0231442cd411134c503003bfdd4b88e8affdf5b13a674da3abb58894d6393dbd",
+      "template_sha256": "0231442cd411134c503003bfdd4b88e8affdf5b13a674da3abb58894d6393dbd"
+    },
+    {
+      "file": "resource-desk/windows_process.py",
+      "source_sha256": "ba5653de90a2d90fd8f3624a03c08158bf7817bbd4704072be8e899726048a8b",
+      "template_sha256": "ba5653de90a2d90fd8f3624a03c08158bf7817bbd4704072be8e899726048a8b"
+    },
+    {
+      "file": "resource-desk/config.json",
+      "source_sha256": "1c33d9c064e09d27be2a580cb79f1b43af3c6466b314c8283ab07013b8cdc51f",
+      "template_sha256": "1c33d9c064e09d27be2a580cb79f1b43af3c6466b314c8283ab07013b8cdc51f"
+    },
+    {
+      "file": "resource-desk/studio-budgets.json",
+      "source_sha256": "1653902ea677291c8c5e665dbe8e1d4fd4f3e08cd27e7ecc856e34358d3d00d7",
+      "template_sha256": "1653902ea677291c8c5e665dbe8e1d4fd4f3e08cd27e7ecc856e34358d3d00d7"
+    },
+    {
+      "file": "guard/wfp_offline.py",
+      "source_sha256": "add4a7ea7e5300b4c192897fcd7faf428c3c8cf5679398fd0029559475742d08",
+      "template_sha256": "1017b3077b6ebd98d62ef3532cafcc3578cffad3f39cf5c9eeafa4c60fb8191d"
+    },
+    {
+      "file": "guard/tools/probe_network.py",
+      "source_sha256": "3bc68f9fbca4ca72131294dcf1af37cdaa9735ecebb0f095382ade7e763e6dbe",
+      "template_sha256": "3bc68f9fbca4ca72131294dcf1af37cdaa9735ecebb0f095382ade7e763e6dbe"
+    },
+    {
+      "file": "motion-generation/momask-local/generate.py",
+      "source_sha256": "19f0db11b7e31b2cfb7f920f97d2a4301fc891aab4b4d8368bc5b7b4fcdb58d6",
+      "template_sha256": "f55c21668fab2d6b393943e34f9290f7aafd33e19b5670f7a575c11dfa350f72"
+    },
+    {
+      "file": "creative/dance_reel/bvh_motion.py",
+      "source_sha256": "bd5c2c45b97f595dbeeb517674590c4a9607468b1e3a25fe7ffdf51521feaf05",
+      "template_sha256": "6e8817db28d538b63d855cc68d0f15313db45a7567adc1be51f59625917efdcd"
+    }
+  ]
+}

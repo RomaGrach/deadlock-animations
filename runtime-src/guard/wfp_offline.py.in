@@ -1,0 +1,121 @@
+"""Per-executable offline policy using documented Windows Filtering Platform APIs.
+
+No service, driver, traffic capture or global firewall changes. --remove reverses
+only this script's deterministic filters and private sublayer.
+"""
+import ctypes as C
+from ctypes import wintypes as W
+import json, sys, uuid
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+SDK = Path(r'@SDK@')
+NAMESPACE = uuid.UUID('239c8e28-c67a-5902-89fd-0ba48e4c6c36')
+class GUID(C.Structure):
+    _fields_ = [('a', W.DWORD), ('b', W.WORD), ('c', W.WORD), ('d', C.c_ubyte*8)]
+    @classmethod
+    def of(cls, value): return cls.from_buffer_copy(uuid.UUID(str(value)).bytes_le)
+class DISPLAY(C.Structure):
+    _fields_ = [('name', W.LPWSTR), ('description', W.LPWSTR)]
+class BLOB(C.Structure):
+    _fields_ = [('size', W.DWORD), ('data', C.c_void_p)]
+class VALUE(C.Structure):
+    _fields_ = [('type', W.DWORD), ('value', C.c_uint64)]
+class CONDITION(C.Structure):
+    _fields_ = [('key', GUID), ('match', W.DWORD), ('value', VALUE)]
+class ACTION(C.Structure):
+    _fields_ = [('type', W.DWORD), ('key', GUID)]
+class CONTEXT(C.Union):
+    _fields_ = [('raw', C.c_uint64), ('key', GUID)]
+class FILTER(C.Structure):
+    _fields_ = [('key', GUID), ('display', DISPLAY), ('flags', W.DWORD),
+                ('provider', C.c_void_p), ('providerData', BLOB), ('layer', GUID),
+                ('sublayer', GUID), ('weight', VALUE), ('count', W.DWORD),
+                ('condition', C.POINTER(CONDITION)), ('action', ACTION),
+                ('context', CONTEXT), ('reserved', C.c_void_p),
+                ('id', C.c_uint64), ('effectiveWeight', VALUE)]
+class SUBLAYER(C.Structure):
+    _fields_ = [('key', GUID), ('display', DISPLAY), ('flags', W.DWORD),
+                ('provider', C.c_void_p), ('providerData', BLOB), ('weight', W.WORD)]
+
+assert C.sizeof(FILTER) == 200 and FILTER.condition.offset == 120
+assert C.sizeof(CONDITION) == 40 and C.sizeof(SUBLAYER) == 72
+api = C.WinDLL('fwpuclnt.dll')
+def bind(name, args):
+    fn = getattr(api, name); fn.argtypes = args; fn.restype = W.DWORD
+    return fn
+P=C.c_void_p
+open_engine=bind('FwpmEngineOpen0',[W.LPCWSTR,W.DWORD,P,P,C.POINTER(P)])
+close_engine=bind('FwpmEngineClose0',[P])
+begin=bind('FwpmTransactionBegin0',[P,W.DWORD])
+commit=bind('FwpmTransactionCommit0',[P])
+abort=bind('FwpmTransactionAbort0',[P])
+add_sub=bind('FwpmSubLayerAdd0',[P,C.POINTER(SUBLAYER),P])
+delete_sub=bind('FwpmSubLayerDeleteByKey0',[P,C.POINTER(GUID)])
+get_app=bind('FwpmGetAppIdFromFileName0',[W.LPCWSTR,C.POINTER(P)])
+free=bind('FwpmFreeMemory0',[C.POINTER(P)])
+add_filter=bind('FwpmFilterAdd0',[P,C.POINTER(FILTER),P,C.POINTER(C.c_uint64)])
+get_filter=bind('FwpmFilterGetByKey0',[P,C.POINTER(GUID),C.POINTER(P)])
+delete_filter=bind('FwpmFilterDeleteByKey0',[P,C.POINTER(GUID)])
+def check(code, operation):
+    if code: raise OSError(f'{operation}: 0x{code:08x}')
+
+layers = {
+    'out_v4':'c38d57d1-05a7-4c33-904f-7fbceee60e82',
+    'out_v6':'4a72393b-319f-44bc-84c3-ba54dcb3b6b4',
+    'in_v4':'e1cd9fe7-f4b5-4273-96c0-592e487b8650',
+    'in_v6':'a3b42c97-9f04-4672-b87e-cee9c483257f',
+}
+sublayer_id = uuid.uuid5(NAMESPACE,'CSDK13 offline sublayer')
+sublayer_key = GUID.of(sublayer_id)
+def run(remove=False):
+    if not C.windll.shell32.IsUserAnAdmin(): raise PermissionError('Administrator approval is required only to set the network policy')
+    paths = sorted(SDK.rglob('*.exe'))
+    if not 3 <= len(paths) <= 100: raise ValueError('Unexpected SDK inventory')
+    engine=P(); check(open_engine(None,10,None,None,C.byref(engine)),'engine open')
+    transaction=False; records=[]
+    try:
+        check(begin(engine,0),'begin'); transaction=True
+        if not remove:
+            sub=SUBLAYER(); sub.key=sublayer_key; sub.display=DISPLAY('CSDK13 offline','User-requested per-executable network block')
+            sub.flags=1; sub.weight=65535
+            code=add_sub(engine,C.byref(sub),None)
+            if code != 0x80320009: check(code,'add sublayer')
+        for path in paths:
+            blob=P()
+            if not remove: check(get_app(str(path),C.byref(blob)),'app id')
+            try:
+                for name,layer in layers.items():
+                    key=GUID.of(uuid.uuid5(NAMESPACE,str(path).casefold()+'|'+name))
+                    if remove:
+                        code=delete_filter(engine,C.byref(key))
+                        if code != 0x80320003: check(code,'delete filter')
+                        continue
+                    condition=CONDITION(); condition.key=GUID.of('d78e1e87-8644-4ea5-9437-d809ecefc971')
+                    condition.match=0; condition.value=VALUE(12,blob.value)
+                    f=FILTER(); f.key=key; f.display=DISPLAY('CSDK13 offline: '+path.name+' '+name,'Block only this executable, including loopback')
+                    f.flags=1|8; f.layer=GUID.of(layer); f.sublayer=sublayer_key
+                    weight=C.c_uint64(0xffffffffffffffff)
+                    f.weight=VALUE(4,C.addressof(weight)); f.count=1; f.condition=C.pointer(condition); f.action.type=0x1001
+                    identifier=C.c_uint64()
+                    code=add_filter(engine,C.byref(f),None,C.byref(identifier))
+                    if code != 0x80320009: check(code,'add filter')
+                    existing=P(); check(get_filter(engine,C.byref(key),C.byref(existing)),'verify filter')
+                    try:
+                        saved=C.cast(existing,C.POINTER(FILTER)).contents
+                        if saved.action.type != 0x1001 or saved.count != 1: raise ValueError('Invalid saved filter')
+                        records.append({'program':str(path),'layer':name,'id':saved.id,'key':str(uuid.UUID(bytes_le=bytes(key)))})
+                    finally: free(C.byref(existing))
+            finally:
+                if blob.value: free(C.byref(blob))
+        if remove: check(delete_sub(engine,C.byref(sublayer_key)),'remove sublayer')
+        check(commit(engine),'commit'); transaction=False
+        return {'success':True,'removed':remove,'programs':len(paths),'filters':records,'sublayer':str(sublayer_id)}
+    finally:
+        if transaction: abort(engine)
+        close_engine(engine)
+
+if __name__ == '__main__':
+    try: result=run('--remove' in sys.argv)
+    except Exception as error: result={'success':False,'error':str(error)}
+    (ROOT/'wfp_rules.json').write_text(json.dumps(result,indent=2),encoding='utf-8')

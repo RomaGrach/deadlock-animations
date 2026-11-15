@@ -1,0 +1,286 @@
+"""DMX file tools and an on-demand native Qt S2FM background worker."""
+from __future__ import annotations
+from api_errors import safe_tools
+import hashlib
+import json
+import math
+from pathlib import Path
+import re
+import subprocess
+import uuid
+
+from mcp.server import MCPServer
+
+ROOT = Path(r'@PROJECT@').resolve()
+CONVERTER = Path(r'@SDK@\game\bin\win64\dmxconvert.exe')
+CACHE = ROOT / '_mcp_cache'
+COPIES = ROOT / 'MCP_Copies'
+mcp = MCPServer('s2fm-scene-files', version='0.5.0', instructions=(
+    'File tools edit NEW saved DMX copies in MCP_Copies; they do not update an open session. '
+    'Background tools control ONLY our own on-demand S2FM process through its native Qt tool plugin '
+    'on a separate NON-INPUT Windows desktop. No mouse, keyboard, focus stealing, desktop switching, '
+    'process injection or socket RPC. Background start consumes GPU/RAM through the resource desk. '
+    'Status never starts GPU work. A scheduled open or render response is not completion proof; '
+    'verify loaded document, actual frames and media decode. Ordinary visible user editor sessions '
+    'are never controlled. Raw channel times can include preroll; inspect before changing.'))
+
+tool=safe_tools(mcp)
+
+def source_path(scene: str) -> Path:
+    path = (ROOT / scene).resolve()
+    if not path.is_relative_to(ROOT) or path.suffix.lower() != '.dmx':
+        raise ValueError('Only DMX files below CSDK13_Projects are allowed')
+    if not path.is_file() or path.stat().st_size > 64 * 1024**2:
+        raise ValueError('Missing or oversized DMX')
+    return path
+
+def convert(source: Path, output: Path, encoding: str) -> None:
+    result = subprocess.run([str(CONVERTER), '-i', str(source), '-o', str(output), '-oe', encoding],
+                            capture_output=True, timeout=45, creationflags=subprocess.CREATE_NO_WINDOW)
+    if result.returncode or not output.is_file() or output.stat().st_size < 50:
+        raise ValueError('Valve DMX conversion failed: '+result.stdout.decode(errors='replace')[-700:])
+
+def checked_directory(path: Path) -> None:
+    if not path.resolve().is_relative_to(ROOT):
+        raise ValueError('Project subdirectory must not redirect outside the allowed root')
+    path.mkdir(exist_ok=True)
+
+def read_scene(scene: str) -> tuple[Path, str]:
+    path = source_path(scene)
+    checked_directory(CACHE)
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    text_path = CACHE / (digest+'.dmx')
+    if not text_path.exists():
+        # The Valve converter does not reliably accept Cyrillic paths.
+        staged = CACHE / ('input_'+uuid.uuid4().hex+'.dmx')
+        staged.write_bytes(path.read_bytes())
+        try: convert(staged, text_path, 'keyvalues2')
+        finally: staged.unlink(missing_ok=True)
+    text = text_path.read_text(encoding='utf-8-sig')
+    if not text.startswith('<!-- dmx encoding keyvalues2'):
+        raise ValueError('Unexpected DMX encoding')
+    return path, text
+
+def blocks(text: str, element_type: str):
+    # Elements can be standalone, or inline after an attribute name.
+    pattern = re.compile(r'"'+re.escape(element_type)+r'"[ \t]*\n[ \t]*\{')
+    for match in pattern.finditer(text):
+        depth=1; quoted=False; escaped=False; cursor=match.end()
+        while cursor < len(text) and depth:
+            char=text[cursor]
+            if quoted:
+                if escaped: escaped=False
+                elif char=='\\': escaped=True
+                elif char=='"': quoted=False
+            elif char=='"': quoted=True
+            elif char=='{': depth+=1
+            elif char=='}': depth-=1
+            cursor+=1
+        if depth: raise ValueError('Unbalanced DMX element')
+        yield match.start(),cursor,text[match.start():cursor]
+
+def attr(block: str, name: str):
+    match=re.search(r'"'+re.escape(name)+r'"\s+"[^"\n]+"\s+"([^"\n]*)"',block)
+    return match[1] if match else None
+
+def channel_parts(block: str):
+    compressed=re.search(r'"compressed" "binary"\s*"(.*?)"',block,re.S)
+    if compressed and compressed[1].strip(): return None
+    time=re.search(r'"times" "time_array"\s*\[(.*?)\]',block,re.S)
+    value=re.search(r'"values" "(vector2|vector3|vector4|quaternion|float|int|bool|color)_array"\s*\[(.*?)\]',block,re.S)
+    if not time or not value: return None
+    times=[float(x) for x in re.findall(r'"([^"\n]+)"',time[1])]
+    values=[[float(y) for y in x.split()] for x in re.findall(r'"([^"\n]+)"',value[2])]
+    if len(times)!=len(values): raise ValueError('Inconsistent DMX log')
+    return time,value,times,values
+
+def write_copy(text: str, output_name: str) -> dict:
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9 _-]{0,100}\.dmx',output_name):
+        raise ValueError('Use a new ASCII .dmx filename, without directories')
+    checked_directory(COPIES)
+    output=(COPIES/output_name).resolve()
+    if not output.is_relative_to(COPIES.resolve()) or output.exists():
+        raise ValueError('Output must be a new scene copy; existing files are never overwritten')
+    token=uuid.uuid4().hex
+    text_path=CACHE/('edit_'+token+'.dmx')
+    binary_path=CACHE/('binary_'+token+'.dmx')
+    check_path=CACHE/('verify_'+token+'.dmx')
+    try:
+        text_path.write_text(text,encoding='utf-8')
+        convert(text_path,binary_path,'binary')
+        convert(binary_path,check_path,'keyvalues2')
+        check=check_path.read_text(encoding='utf-8-sig')
+        if 'format sfm_session ' not in check[:120]: raise ValueError('Not an SFM session')
+        # Exclusive creation prevents replacing an open scene or another caller's file.
+        with output.open('xb') as stream: stream.write(binary_path.read_bytes())
+    finally:
+        for temporary in (text_path,binary_path,check_path): temporary.unlink(missing_ok=True)
+    return {'path':str(output),'bytes':output.stat().st_size,
+            'validation':'Valve binary -> text round-trip passed',
+            'editor_reloaded':False,'rendered':False}
+
+@tool()
+def scene_summary(scene: str='Deadlock_Abrams_Test.dmx') -> dict:
+    """Inspect a saved DMX scene: map, models, cameras and real animated channels. Does not inspect the GUI."""
+    path,text=read_scene(scene)
+    channels=[]
+    for _,_,block in blocks(text,'DmeChannel'):
+        parts=channel_parts(block)
+        if parts: channels.append((attr(block,'name'),parts))
+    return {'path':str(path),'map_names':sorted(set(re.findall(r'"mapname" "string" "([^"\n]+)"',text))),
+            'models':sorted(set(re.findall(r'"modelName" "string" "([^"\n]+)"',text))),
+            'cameras':[{'name':attr(b,'name'),'fov':attr(b,'fieldOfView')} for _,_,b in blocks(text,'DmeCamera')],
+            'channels':len(channels),'animated_channels':sum(len(set(tuple(v) for v in p[3]))>1 for _,p in channels),
+            'live_control':False,'background_render':False}
+
+@tool()
+def list_channels(scene: str='Deadlock_Abrams_Test.dmx', contains: str='', limit: int=50) -> dict:
+    """List bone/root channels and their RAW DMX key time ranges; these may include preroll."""
+    _,text=read_scene(scene); rows=[]
+    for _,_,block in blocks(text,'DmeChannel'):
+        name=attr(block,'name') or ''
+        if contains.casefold() not in name.casefold(): continue
+        parts=channel_parts(block)
+        if not parts: continue
+        _,v,times,values=parts
+        rows.append({'id':attr(block,'id'),'name':name,'type':v[1],'target':attr(block,'toElement'),'attribute':attr(block,'toAttribute'),'keys':len(times),'raw_time_range':times[::max(1,len(times)-1)] if times else [],
+                     'changes':len(set(tuple(value) for value in values))>1})
+    return {'total_matches':len(rows),'channels':rows[:max(1,min(limit,200))]}
+
+@tool()
+def get_channel(scene: str, channel: str, limit: int=8) -> dict:
+    """Sample real keyframes by exact channel name or UUID. Prefer UUID in multi-hero scenes with repeated bone names; times are raw local DMX."""
+    _,text=read_scene(scene)
+    matches=[b for _,_,b in blocks(text,'DmeChannel') if attr(b,'name')==channel or attr(b,'id')==channel]
+    if len(matches)!=1: raise ValueError('Channel missing or ambiguous')
+    parts=channel_parts(matches[0])
+    if not parts: raise ValueError('Only supported uncompressed typed channels can be sampled')
+    _,value,times,values=parts; limit=max(2,min(limit,50))
+    indices=sorted({round(i*(len(times)-1)/(limit-1)) for i in range(limit)}) if times else []
+    return {'channel':channel,'type':value[1],'key_count':len(times),
+            'samples':[{'raw_time':times[i],'value':values[i]} for i in indices]}
+
+@tool()
+def set_channel_keyframes(scene: str, channel: str, raw_times: list[float], values: list[list[float]], output_name: str) -> dict:
+    """Replace an uncompressed typed channel's keys by name or UUID in a NEW DMX copy. Values are vectors, including width-1 float/int/bool values. Use UUID for repeated bone names. Raw times include preroll."""
+    _,text=read_scene(scene)
+    matches=[(a,b,s) for a,b,s in blocks(text,'DmeChannel') if attr(s,'name')==channel or attr(s,'id')==channel]
+    if len(matches)!=1: raise ValueError('Channel missing or ambiguous')
+    start,end,block=matches[0]; parts=channel_parts(block)
+    if not parts: raise ValueError('Unsupported/compressed channel')
+    time,value,_,_=parts
+    dimensions={'vector2':2,'vector3':3,'vector4':4,'quaternion':4,'float':1,'int':1,'bool':1,'color':4}[value[1]]
+    if not 1<=len(raw_times)<=4096 or len(raw_times)!=len(values): raise ValueError('Invalid key count')
+    if any(not math.isfinite(t) or abs(t)>86400 for t in raw_times): raise ValueError('Invalid time')
+    if any(a>=b for a,b in zip(raw_times,raw_times[1:])): raise ValueError('Times must strictly increase')
+    if any(len(v)!=dimensions or any(not math.isfinite(x) or abs(x)>1e7 for x in v) for v in values): raise ValueError('Invalid value')
+    if value[1]=='quaternion' and any(abs(sum(x*x for x in v)-1)>0.01 for v in values): raise ValueError('Quaternion must be normalized')
+    if value[1]=='bool' and any(v[0] not in (0,1) for v in values):raise ValueError('Boolean keys must be 0 or 1')
+    if value[1] in ('int','color') and any(x!=int(x) for v in values for x in v):raise ValueError('Integer/color keys must be integral')
+    if value[1]=='color' and any(not 0<=x<=255 for v in values for x in v):raise ValueError('Color channels use RGBA byte values 0..255')
+    for a,b,replacement in sorted([(time.start(1),time.end(1),'\n'+',\n'.join('"'+format(t,'.6f')+'"' for t in raw_times)+'\n'),
+                                    (value.start(2),value.end(2),'\n'+',\n'.join('"'+' '.join(format(x,'.9g') for x in v)+'"' for v in values)+'\n')],reverse=True):
+        block=block[:a]+replacement+block[b:]
+    block=re.sub(r'("curvetypes" "int_array"\s*\[).*?(\])',r'\1\n\2',block,flags=re.S)
+    return write_copy(text[:start]+block+text[end:],output_name)
+
+@tool()
+def set_camera_fov(scene: str, camera: str, degrees: float, output_name: str) -> dict:
+    """Set one camera's field of view in a NEW valid DMX copy, without touching windows."""
+    if not math.isfinite(degrees) or not 5<=degrees<=150: raise ValueError('FOV must be 5..150 degrees')
+    _,text=read_scene(scene)
+    import scene_authoring
+    changed,report=scene_authoring.set_camera(text,camera,fov=degrees)
+    return dict(write_copy(changed,output_name),edit=report)
+
+@tool()
+def list_scene_objects(scene: str='Deadlock_Abrams_Test.dmx') -> dict:
+    """List named model objects with their root transforms and the exact position/orientation channels to edit. Saved DMX data only."""
+    _,text=read_scene(scene)
+    transforms={attr(b,'id'):b for _,_,b in blocks(text,'DmeTransform')}
+    channels={}
+    for _,_,b in blocks(text,'DmeChannel'):
+        channels.setdefault(attr(b,'toElement'),[]).append({'name':attr(b,'name'),'attribute':attr(b,'toAttribute')})
+    rows=[]
+    for _,_,b in blocks(text,'DmeGameModel'):
+        transform=attr(b,'transform');root=transforms.get(transform,'')
+        rows.append({'name':attr(b,'name'),'model':attr(b,'modelName'),'transform_id':transform,
+            'position':attr(root,'position'),'quaternion':attr(root,'orientation'),'channels':channels.get(transform,[])})
+    return {'objects':rows,'editor_values_may_differ':True}
+
+@tool()
+def add_prop_model(scene: str, shot: str, name: str, model_asset: str, position: list[float], quaternion: list[float], output_name: str) -> dict:
+    """Add a simple prop model, editable root transform and animation channels to a NEW DMX copy. Requires one existing animation clip in the named shot. Rigged-character bone import is not supported by this operation. Reload with background_open_scene, then render to verify visibility."""
+    import model_files
+    _,text=read_scene(scene)
+    edited,object_info=model_files.add_prop(text,shot,name,model_asset,position,quaternion,blocks,attr)
+    result=write_copy(edited,output_name)
+    result.update(object_info)
+    return result
+
+@tool()
+def background_status() -> dict:
+    """Read status of the on-demand native Qt worker and its open SFM document. Does not start the editor or GPU work."""
+    import worker_control
+    return worker_control.status()
+
+@tool()
+def background_start(owner: str) -> dict:
+    """Start an offline S2FM worker on a separate NON-INPUT Windows desktop with a resource-desk lease. No mouse, keyboard or desktop switching. May queue for resources; status must confirm readiness."""
+    import worker_control
+    return worker_control.start(owner)
+
+@tool()
+def background_open_scene(owner: str,scene: str) -> dict:
+    """Schedule opening an existing project DMX through the native Qt bridge. Requires a responsive background worker. Does not change a visible user window. A scheduled response is not load confirmation."""
+    import worker_control
+    return worker_control.open_scene(scene,owner=owner)
+
+@tool()
+def background_render(owner: str,preview: bool=False,width: int=1280,height: int=720) -> dict:
+    """Schedule native S2FM PNG image-sequence export with explicit even dimensions (default 1280x720), in a NEW project renders subfolder. Requires an open scene and a GPU lease held by the worker. Returns a pending render, not a finished video."""
+    import worker_control
+    return worker_control.render(preview,owner=owner,width=width,height=height)
+
+@tool()
+def background_render_status(owner: str) -> dict:
+    """Read the latest background render's PNG count and native progress dialog state. Does not assert completion or start work."""
+    import worker_control
+    return worker_control.render_status(owner=owner)
+
+@tool()
+def background_render_scene(owner: str,scene: str,expected_frames: int,preview: bool=False,output_name: str='S2FM_Render.mp4',timeout_seconds: int=600,width: int=1280,height: int=720) -> dict:
+    """Complete a background render in ONE MCP call: resource lease, start private-desktop worker, load a project scene, export PNG, encode/fully decode MP4, stop own worker and release resources. No Computer Use. Requires no existing worker. Client read timeout must exceed timeout_seconds; use the bundled call.py --timeout 900 for short-lived clients. Expected frames must match the saved scene's duration at 24 fps."""
+    import worker_control
+    return worker_control.render_scene(scene,expected_frames,preview,output_name,timeout_seconds,owner=owner,width=width,height=height)
+
+@tool()
+def background_finish_render(owner: str,expected_frames: int,framerate: float=24,output_name: str='S2FM_Render.mp4') -> dict:
+    """Finish the latest inactive render: require a complete contiguous PNG sequence, encode H.264 yuv420p MP4, probe every frame and fully decode it. Existing unrelated outputs are never overwritten. This validates media, not the artistic result."""
+    import worker_control
+    return worker_control.finish_render(expected_frames,framerate,output_name,owner=owner)
+
+@tool()
+def background_stop(owner: str) -> dict:
+    """Ask our background Qt application to quit. Rejects an active render or an unsaved document. Resource release is confirmed separately by background_status."""
+    import worker_control
+    current=worker_control.authorize(owner)
+    result=worker_control.stop(owner=owner)
+    result.update(worker_control.wait_released(owner,current['job_id'],current['pid'],timeout_seconds=25))
+    return result
+
+from tools_v3 import register as register_v3
+register_v3(mcp,read_scene,write_copy)
+from native_tools import register as register_native
+register_native(mcp,read_scene,write_copy,channel_parts)
+from resource_tools import register as register_resources
+register_resources(mcp)
+from tools_rig import register as register_rig
+register_rig(mcp,read_scene,write_copy)
+from tools_motion import register as register_motion
+register_motion(mcp,read_scene,write_copy)
+from tools_momask import register as register_momask
+register_momask(mcp,read_scene,write_copy)
+
+if __name__=='__main__':
+    mcp.run(transport='stdio')

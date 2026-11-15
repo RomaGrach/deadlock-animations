@@ -1,0 +1,8 @@
+"""One application UI, embedded identically in the local browser and MCP App."""
+import json
+from pathlib import Path
+
+
+def render(state, token=None, plugin=False):
+    boot = json.dumps({'state': state, 'token': token, 'plugin': plugin}, ensure_ascii=False).replace('<', '\\u003c')
+    return Path(__file__).with_name('panel.html').read_text('utf-8').replace('__BOOTSTRAP__', boot)

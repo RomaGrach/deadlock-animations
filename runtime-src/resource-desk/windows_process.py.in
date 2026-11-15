@@ -1,0 +1,112 @@
+"""Our process tree only: suspended launch, Job Object commit quota, close-to-kill."""
+import ctypes
+from ctypes import wintypes as w
+import os
+import subprocess
+
+
+def fn(dll, name, result, arguments):
+    method = getattr(dll, name); method.restype = result; method.argtypes = arguments
+    return method
+
+
+def check(value):
+    if not value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return value
+
+
+class Basic(ctypes.Structure):
+    _fields_ = [('process_time', ctypes.c_longlong), ('job_time', ctypes.c_longlong),
+                ('flags', w.DWORD), ('min_ws', ctypes.c_size_t), ('max_ws', ctypes.c_size_t),
+                ('active_processes', w.DWORD), ('affinity', ctypes.c_size_t),
+                ('priority', w.DWORD), ('scheduling_class', w.DWORD)]
+
+
+class IO(ctypes.Structure):
+    _fields_ = [(key, ctypes.c_ulonglong) for key in
+                ('read_ops', 'write_ops', 'other_ops', 'read_bytes', 'write_bytes', 'other_bytes')]
+
+
+class Limits(ctypes.Structure):
+    _fields_ = [('basic', Basic), ('io', IO)] + [(key, ctypes.c_size_t) for key in
+                ('process_memory', 'job_memory', 'peak_process_memory', 'peak_job_memory')]
+
+
+class Cpu(ctypes.Structure):
+    _fields_ = [('flags', w.DWORD), ('rate', w.DWORD)]
+
+
+class Accounting(ctypes.Structure):
+    _fields_ = [(key, ctypes.c_longlong) for key in ('user', 'kernel', 'period_user', 'period_kernel')] + [
+        (key, w.DWORD) for key in ('faults', 'total', 'active', 'terminated')]
+
+
+def identity(pid):
+    if os.name != 'nt':
+        return None
+    dll = ctypes.WinDLL('kernel32', use_last_error=True)
+    handle = fn(dll, 'OpenProcess', w.HANDLE, [w.DWORD, w.BOOL, w.DWORD])(0x1000, False, pid)
+    if not handle:
+        # Access denied is not proof that a process exited.
+        return 'unknown' if ctypes.get_last_error() == 5 else None
+    try:
+        created, ended, kernel, user = (w.FILETIME() for _ in range(4))
+        check(fn(dll, 'GetProcessTimes', w.BOOL, [w.HANDLE] + [ctypes.POINTER(w.FILETIME)] * 4)(
+            handle, ctypes.byref(created), ctypes.byref(ended), ctypes.byref(kernel), ctypes.byref(user)))
+        code = w.DWORD()
+        check(fn(dll, 'GetExitCodeProcess', w.BOOL, [w.HANDLE, ctypes.POINTER(w.DWORD)])(handle, ctypes.byref(code)))
+        if code.value != 259:
+            return None
+        return str((created.dwHighDateTime << 32) | created.dwLowDateTime)
+    finally:
+        fn(dll, 'CloseHandle', w.BOOL, [w.HANDLE])(handle)
+
+
+class OwnedProcess:
+    def __init__(self, command, cwd, env, commit_mib, cpu_percent):
+        if os.name != 'nt':
+            raise OSError('Защищённый запуск разрешён только в Windows')
+        self.dll = ctypes.WinDLL('kernel32', use_last_error=True)
+        self.handle = check(fn(self.dll, 'CreateJobObjectW', w.HANDLE, [ctypes.c_void_p, w.LPCWSTR])(None, None))
+        self.process = None
+        try:
+            limits = Limits(); limits.basic.flags = 0x200 | 0x2000
+            limits.job_memory = commit_mib * 1024 ** 2
+            self._set(9, limits)
+            self._set(15, Cpu(1 | 4, cpu_percent * 100))
+            self.process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                creationflags=subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS | 4)
+            check(fn(self.dll, 'AssignProcessToJobObject', w.BOOL, [w.HANDLE, w.HANDLE])(
+                self.handle, int(self.process._handle)))
+            # NtResumeProcess resumes all suspended threads only after quotas/ownership exist.
+            status = fn(ctypes.WinDLL('ntdll'), 'NtResumeProcess', w.LONG, [w.HANDLE])(int(self.process._handle))
+            if status != 0:
+                raise OSError(f'NtResumeProcess: {status}')
+        except BaseException:
+            if self.process is not None:
+                self.process.kill(); self.process.wait(timeout=5)
+            self.close()
+            raise
+
+    def _set(self, kind, value):
+        check(fn(self.dll, 'SetInformationJobObject', w.BOOL,
+                 [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD])(
+                     self.handle, kind, ctypes.byref(value), ctypes.sizeof(value)))
+
+    def active_count(self):
+        info = Accounting()
+        check(fn(self.dll, 'QueryInformationJobObject', w.BOOL,
+                 [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD, ctypes.c_void_p])(
+                     self.handle, 1, ctypes.byref(info), ctypes.sizeof(info), None))
+        return info.active
+
+    def terminate(self):
+        if self.handle:
+            check(fn(self.dll, 'TerminateJobObject', w.BOOL, [w.HANDLE, w.UINT])(self.handle, 1))
+
+    def close(self):
+        if self.handle:
+            fn(self.dll, 'CloseHandle', w.BOOL, [w.HANDLE])(self.handle)
+            self.handle = None
