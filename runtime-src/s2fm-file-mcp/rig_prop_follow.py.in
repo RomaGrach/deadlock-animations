@@ -1,0 +1,79 @@
+"""Bake a rigid animated prop to successive hands in a saved S2FM shot."""
+import bisect
+
+import scene_authoring as dm
+import skeleton_pose as sk
+from fast_dmx_edit import BatchDMX
+from rig_attachment import _log_entries, _merge, _sample_times
+
+
+def relative(base, target):
+    inv = sk.qinv(base[1])
+    return sk.qrotate(inv, sk.vsub(target[0], base[0])), sk.qnorm(sk.qmul(inv, target[1]))
+
+
+def bake_prop(text, prop, hands, switch_frames, raw_times, kind="DmeGameModel"):
+    times = [round(t * 10000) / 10000 for t in _sample_times(raw_times)]
+    if (not 1 <= len(hands) <= 16 or len(switch_frames) != len(hands)
+            or any(type(i) is not int for i in switch_frames)
+            or switch_frames[0] != 0 or switch_frames[-1] >= len(times)
+            or any(a >= b for a, b in zip(switch_frames, switch_frames[1:]))
+            or any(len(pair) != 2 or not all(pair) for pair in hands)):
+        raise ValueError("Specify [model, bone] per hand and increasing switch indices starting at 0")
+    if kind not in ("DmeGameModel", "DmeDag"):
+        raise ValueError("Prop kind must be DmeGameModel or DmeDag")
+    prop_block = dm.one(text, kind, prop)[2]
+    prop_id = dm.attr(prop_block, "id")
+    rigs = {}
+    drivers = []
+    for model, bone in hands:
+        if model not in rigs:
+            rigs[model] = sk.SkeletonScene(text, model)
+        rig = rigs[model]
+        bone_id = rig.resolve_bone(bone)
+        if rig.nodes[prop_id]["type"] == "DmeDag" and prop_id in rig.bones:
+            raise ValueError("Prop selector points to an actor bone, not a separate object")
+        bone_path = rig._dag_transforms(bone_id)
+        prop_path = rig._dag_transforms(prop_id)
+        if prop_path[-1] in bone_path or rig.model_transform_id in prop_path or bone_path[0] != prop_path[0]:
+            raise ValueError("Prop and drivers must be separate objects in the same scene DAG")
+        drivers.append((rig, bone_id))
+    evaluator = drivers[0][0]
+    ids = [prop_id, *(bone_id for _, bone_id in drivers)]
+    timing = evaluator.validate_compatible_timeframes(ids)
+    prop_path = evaluator._dag_transforms(prop_id)
+    target = {"transform_id": prop_path[-1]}
+    p_id, p_old = _log_entries(text, target, "position")
+    q_id, q_old = _log_entries(text, target, "orientation")
+    world = evaluator.sample_dag_world(prop_id, times[0])
+    positions, rotations = [], []
+    previous_index = None
+    for index, t in enumerate(times):
+        current = bisect.bisect_right(switch_frames, index) - 1
+        rig, bone = drivers[current]
+        hand = rig.sample_world(bone, t)
+        if current != previous_index:
+            if previous_index is not None:
+                prior_rig, prior_bone = drivers[previous_index]
+                world = sk.compose(prior_rig.sample_world(prior_bone, t), offset)
+            offset = relative(hand, world)
+        world = sk.compose(hand, offset)
+        parent = ([0, 0, 0], [0, 0, 0, 1])
+        for transform in prop_path[:-1]:
+            parent = sk.compose(parent, evaluator._sample_transform(transform, t))
+        p, q = relative(parent, world)
+        if rotations and sk.vdot(rotations[-1], q) < 0:
+            q = sk.vmul(q, -1)
+        positions.append(p)
+        rotations.append(q)
+        previous_index = current
+
+    edit = BatchDMX(text)
+    pt, pv, p_kept = _merge(p_old, times, positions)
+    qt, qv, q_kept = _merge(q_old, times, rotations)
+    edit.keyframes(p_id, "vector3", pt, pv)
+    edit.keyframes(q_id, "quaternion", qt, qv)
+    return edit.finish(), {"prop_id": prop_id, "samples": len(times),
+                           "handoffs_at_raw_times": [times[i] for i in switch_frames[1:]],
+                           "outside_keys_preserved": {"position": p_kept, "orientation": q_kept},
+                           "timing": timing, "runtime_verified": False}

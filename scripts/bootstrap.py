@@ -14,7 +14,7 @@ from materialize_runtime import materialize, render_tree
 from setup_support import backup_replace, digest, download, extract_zip, populate_sdk, register_bridge, steam_game, write_json
 
 PACKAGE = Path(__file__).resolve().parents[1]
-VERSION = '0.2.0'
+VERSION = '0.3.0'
 
 
 def run(argv, *, cwd=None, capture=False, timeout=3600):

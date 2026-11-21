@@ -965,16 +965,19 @@ def set_particle_wrapper_transform(text,name,position=None,quaternion=None):
     return text,{'particle':name,'wrapper_dag_id':node['id'],'transform_id':tid,'position':position,'quaternion':quaternion,'space':'wrapper parent','attached_to_bone':False}
 
 
-def inspect_dag_hierarchy(text, kind, name, object_id=None):
+def inspect_dag_hierarchy(text, kind, name, object_id=None, *, nodes=None, transform_channels=None):
     """Inspect direct children edges from object toward scene; no world evaluation."""
     allowed=('DmeDag','DmeGameModel','DmeCamera','DmeGamePointLight','DmeGameParticleSystem')
     if kind not in allowed:raise ValueError('Unsupported DAG object type')
+    if nodes is None:
+        nodes=graph_index(text)
     if object_id:
-        obj,block=_by_id(text,object_id)
+        obj=nodes.get(object_id)
+        if obj is None:raise ValueError('Unknown DAG object UUID')
+        block=text[obj['start']:obj['end']]
         if obj['type']!=kind or attr(block,'name')!=name:raise ValueError('Object ID/type/name mismatch')
     else:
         a,b,block=one(text,kind,name);object_id=attr(block,'id')
-    nodes=graph_index(text)
     def parent_of(child_id):
         child=nodes[child_id];positions=[m.start() for m in re.finditer(r'"element"\s+"'+re.escape(child_id)+r'"',text)]
         positions.append(child['start'])
@@ -999,13 +1002,24 @@ def inspect_dag_hierarchy(text, kind, name, object_id=None):
     chain=[];current=nodes[object_id];seen=set()
     while current:
         if current['id'] in seen:raise ValueError('Cycle in DAG parents')
-        seen.add(current['id']);_,body=_by_id(text,current['id'])
+        seen.add(current['id']);body=text[current['start']:current['end']]
         entry={'id':current['id'],'kind':current['type'],'name':current['name']}
         try:
-            (_,_,tr),_=_transform(text,body);tid=attr(tr,'id')
+            shape_at=body.find('"shape"')
+            tid=attr(body[:shape_at], 'transform') if shape_at>=0 else None
+            if tid:
+                tr_node=nodes.get(tid)
+                if not tr_node or tr_node['type']!='DmeTransform':raise ValueError('Invalid transform reference')
+                tr=text[tr_node['start']:tr_node['end']]
+            else:
+                (_,_,tr),_=_transform(text,body);tid=attr(tr,'id')
+            def channels(field):
+                if transform_channels is not None:
+                    return [x['id'] for x in transform_channels.get((tid,field),[])]
+                return [attr(c,'id') for _,_,c in _channels_to(text,tid,field)]
             entry.update({'transform_id':tid,'position':attr(tr,'position'),'orientation':attr(tr,'orientation'),
-                          'position_channels':[attr(c,'id') for _,_,c in _channels_to(text,tid,'position')],
-                          'orientation_channels':[attr(c,'id') for _,_,c in _channels_to(text,tid,'orientation')]})
+                          'position_channels':channels('position'),
+                          'orientation_channels':channels('orientation')})
         except ValueError:entry['transform_unavailable']=True
         chain.append(entry);current=parent_of(current['id'])
     return {'object_id':object_id,'chain_object_to_root':chain,'world_transform_evaluated':False,'coordinate_note':'Transforms are in each parent coordinate system; animation may override cached values.'}

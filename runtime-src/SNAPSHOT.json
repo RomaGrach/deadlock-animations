@@ -1,7 +1,7 @@
 {
   "date": "2026-11-16",
   "bridge_version": "0.5.0",
-  "note": "Relocatable source templates, not installed binaries. Source hashes are provenance, not proof of a new machine run.",
+  "note": "Relocatable source templates, not installed binaries. Per-file upstream hashes track the base snapshot and selected later updates.",
   "files": [
     {
       "file": "s2fm-file-mcp/api_errors.py",
@@ -75,8 +75,8 @@
     },
     {
       "file": "s2fm-file-mcp/scene_authoring.py",
-      "source_sha256": "88a76cba9fc27de8268a277270cdd615cc3fc6949771c8b6addededda307c910",
-      "template_sha256": "f735ac30379b889ceb714552d32d483a2b7f920d4c412eb5c3e3339582ec3dd7"
+      "source_sha256": "0085028f30dd921101a14d0adb891e8e9889430d4a48e6243b50213b1669f71e",
+      "template_sha256": "0f7b1d853b74b6884e4167d5ab8f3b0556c042dd23dc27244fb86ff3590109f4"
     },
     {
       "file": "s2fm-file-mcp/server.py",
@@ -85,8 +85,8 @@
     },
     {
       "file": "s2fm-file-mcp/skeleton_pose.py",
-      "source_sha256": "a1c1890a8948fc20a599d08b8a848b8b2119e96aae2aa402ffda7190094ba6da",
-      "template_sha256": "13dcb8fc3e4252400216768933e3a09467988147558566542793e903c3c5cfcb"
+      "source_sha256": "d5d496d7b19ffe8c8ddede507b78845accd0704a16cbac28430b6bf1f32983ad",
+      "template_sha256": "64eb7a6bf8990bb85b85d7c9ddfb05eeb443c8d29ccb5a44c2e7746246a498ce"
     },
     {
       "file": "s2fm-file-mcp/source2_assets.py",
@@ -105,8 +105,8 @@
     },
     {
       "file": "s2fm-file-mcp/tools_rig.py",
-      "source_sha256": "83855b010c83d9ca26a1d2124acd18333eaa208149e1b337a3ca7e21a7b977d2",
-      "template_sha256": "83855b010c83d9ca26a1d2124acd18333eaa208149e1b337a3ca7e21a7b977d2"
+      "source_sha256": "40bddeab46c9fc83198c83428cd07c2859ee4d06cb6149421a4250a78ca83475",
+      "template_sha256": "e5fb25a2bff2b30ad79afaf25211d435f24dc28a66a4f4cccf879b238646a94b"
     },
     {
       "file": "s2fm-file-mcp/tools_v3.py",
@@ -237,6 +237,16 @@
       "file": "creative/dance_reel/bvh_motion.py",
       "source_sha256": "bd5c2c45b97f595dbeeb517674590c4a9607468b1e3a25fe7ffdf51521feaf05",
       "template_sha256": "6e8817db28d538b63d855cc68d0f15313db45a7567adc1be51f59625917efdcd"
+    },
+    {
+      "file": "s2fm-file-mcp/fast_dmx_edit.py",
+      "source_sha256": "e6de6367719b0db7673c06779606f3981b8e58ef6a709a0a1703da578860902f",
+      "template_sha256": "6ddb8b7860f3e5d168e53437dd5e429aa927b81bdd0c0a20863ce89e5738eea1"
+    },
+    {
+      "file": "s2fm-file-mcp/rig_prop_follow.py",
+      "source_sha256": "5378a1547f6550343ff201753e16a107e606257941ff14272d88ef46d7aaf9f8",
+      "template_sha256": "440ac1a998855864f1ab7a58437a2dea0029ebcda8f77a4e1b8c92c175519149"
     }
   ]
 }

@@ -201,7 +201,7 @@ class SkeletonScene:
         if not node or node['type'] not in ('DmeDag','DmeGameModel','DmeCamera','DmeGamePointLight','DmeGameParticleSystem'):
             raise ValueError('Expected a supported DAG object UUID')
         if dag_id not in self._world_chain:
-            info=dm.inspect_dag_hierarchy(self.text,node['type'],node['name'],object_id=dag_id)
+            info=dm.inspect_dag_hierarchy(self.text,node['type'],node['name'],object_id=dag_id, nodes=self.nodes, transform_channels=self._channels)
             chain=info['chain_object_to_root']
             if any(not item.get('transform_id') for item in chain):raise ValueError('Missing transform in DAG parent chain')
             self._world_chain[dag_id]=[item['transform_id'] for item in reversed(chain)]

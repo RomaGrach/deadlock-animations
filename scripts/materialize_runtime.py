@@ -77,7 +77,7 @@ def materialize(config, dry_run=False):
             out = target / relative
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_text(text, encoding='utf-8', newline='\n')
-        manifest = {'source_package': 'deadlock-animations 0.2.0',
+        manifest = {'source_package': 'deadlock-animations 0.3.0',
                     'files': {name: hashlib.sha256(text.encode()).hexdigest()
                               for name, text in outputs.items()},
                     'sdk_modified': False, 'apps_started': False}

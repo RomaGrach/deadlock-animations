@@ -91,3 +91,13 @@ def register(mcp, read_scene, write_copy):
             reference_mode=reference_mode,reference_time=reference_time,
             local_offset=local_offset,local_rotation=local_rotation)
         return dict(write_copy(changed,output_name),edit=details)
+
+    @tool()
+    def bake_prop_handoffs(scene: str, prop: str, hands: list[list[str]],
+                           switch_frames: list[int], raw_times: list[float],
+                           output_name: str, kind: str='DmeGameModel') -> dict:
+        """Bake a separate animated prop from its initial world pose through successive hands into a new DMX. Each hands entry is [model, bone]; switch_frames are 0-based indices into raw_times, starting at 0. Preserves pose at each switch and keys outside the interval. CPU only. Pose the fingers and validate the contact in S2FM separately. For a throw or placement, author the motion after the hold interval explicitly."""
+        from rig_prop_follow import bake_prop
+        _, text = read_scene(scene)
+        changed, evidence = bake_prop(text, prop, hands, switch_frames, raw_times, kind)
+        return dict(write_copy(changed, output_name), edit=evidence)

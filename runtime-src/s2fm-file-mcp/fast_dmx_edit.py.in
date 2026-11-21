@@ -1,0 +1,125 @@
+"""Batch edits of existing DMX camera/float channels using one immutable graph index.
+
+No nodes/IDs/references are created or deleted. Unsupported/ambiguous graph
+shapes are rejected; build a fresh instance for each new text revision.
+"""
+from __future__ import annotations
+import bisect, math, re
+import scene_authoring as dm
+
+class BatchDMX:
+    def __init__(self,text):
+        self.text=text;self.nodes=dm.graph_index(text);self.patches=[]
+        self.ordered=sorted(self.nodes.values(),key=lambda n:n['start']);self.starts=[n['start'] for n in self.ordered]
+        self.parents={};stack=[]
+        for n in self.ordered:
+            while stack and stack[-1]['end']<=n['start']:stack.pop()
+            if stack and n['end']>stack[-1]['end']:raise ValueError('Overlapping graph nodes')
+            self.parents[n['id']]=stack[-1]['id'] if stack else None;stack.append(n)
+        self.channels={}
+        for n in self.ordered:
+            if n['type']!='DmeChannel':continue
+            target=self.get(n['id'],'toElement');field=self.get(n['id'],'toAttribute')
+            self.channels.setdefault((target,field),[]).append(n['id'])
+    def owner(self,pos):
+        i=bisect.bisect_right(self.starts,pos)-1
+        if i<0:return None
+        n=self.ordered[i]
+        while n and n['end']<=pos:n=self.nodes.get(self.parents[n['id']])
+        return n['id'] if n else None
+    def direct(self,ident,field):
+        n=self.nodes.get(ident)
+        if n is None:raise ValueError('Unknown graph ID '+str(ident))
+        body=self.text[n['start']:n['end']]
+        pattern=re.compile(r'"'+re.escape(field)+r'"\s+"([^"\n]+)"\s+"([^"\n]*)"')
+        hits=[m for m in pattern.finditer(body) if self.owner(n['start']+m.start())==ident]
+        if len(hits)!=1:raise ValueError('Expected one direct attribute '+field+' on '+str(ident))
+        m=hits[0];return m[1],m[2],n['start']+m.start(2),n['start']+m.end(2)
+    def get(self,ident,field):return self.direct(ident,field)[1]
+    def scalar(self,ident,field,typ,value):
+        actual,_,a,b=self.direct(ident,field)
+        if actual!=typ:raise ValueError('Unexpected attribute type')
+        self.patches.append((a,b,str(value)))
+    def select(self,kind,selector):
+        found=[n for n in self.nodes.values() if n['type']==kind and (n['id']==selector or n['name']==selector)]
+        if len(found)!=1:raise ValueError('Missing or ambiguous '+kind)
+        return found[0]['id']
+    def channel(self,target,field):
+        ids=self.channels.get((target,field),[])
+        if len(ids)!=1:raise ValueError('Expected exactly one channel for '+field)
+        return ids[0]
+    def keyframes(self,cid,kind,times,values):
+        if self.nodes[cid]['type']!='DmeChannel' or self.get(cid,'mode')!='3':raise ValueError('Expected mode=3 channel')
+        width={'vector3':3,'quaternion':4,'float':1,'bool':1}[kind]
+        if not isinstance(times,list) or not isinstance(values,list) or not times or len(times)!=len(values) or len(times)>4096:raise ValueError('Invalid key arrays')
+        if any(isinstance(t,bool) or not isinstance(t,(int,float)) or not math.isfinite(t) or abs(t)>86400 for t in times) or any(a>=b for a,b in zip(times,times[1:])):raise ValueError('Invalid raw times')
+        vecs=[]
+        for value in values:
+            row=[value] if kind in ('float','bool') and isinstance(value,(int,float)) and not isinstance(value,bool) else value
+            if not isinstance(row,(list,tuple)) or len(row)!=width or any(isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) or abs(v)>1e7 for v in row):raise ValueError('Invalid key value')
+            if kind=='quaternion' and abs(sum(v*v for v in row)-1)>.001:raise ValueError('Invalid quaternion')
+            if kind=='bool' and row[0] not in (0,1):raise ValueError('Invalid bool key')
+            vecs.append(row)
+        n=self.nodes[cid];body=self.text[n['start']:n['end']]
+        layer='Dme'+{'vector3':'Vector3','quaternion':'Quaternion','float':'Float','bool':'Bool'}[kind]+'LogLayer'
+        layers=[x for x in self.ordered if x['type']==layer and n['start']<x['start'] and x['end']<n['end']]
+        if len(layers)!=1 or re.search(r'"compressed"\s+"binary"\s*"\s*[^\s"]',body,re.S):raise ValueError('Unsupported layers or compressed log')
+        ln=layers[0];chunk=self.text[ln['start']:ln['end']]
+        def array(field,typ):
+            m=re.search(r'"'+field+r'"\s+"'+typ+r'"\s*\[(.*?)\]',chunk,re.S)
+            if not m:raise ValueError('Missing channel array '+field)
+            return m
+        tm=array('times','time_array');vm=array('values',kind+'_array');cm=array('curvetypes','int_array')
+        oldtimes=re.findall(r'"([^"\n]+)"',tm[1]);oldvals=re.findall(r'"([^"\n]+)"',vm[1]);curves=re.findall(r'"([^"\n]+)"',cm[1])
+        if len(oldtimes)!=len(oldvals) or curves and len(oldtimes)!=len(times):raise ValueError('Inconsistent keys or cannot preserve curves')
+        self.patches.append((ln['start']+tm.start(1),ln['start']+tm.end(1),'\n'+',\n'.join('"'+format(x,'.6f')+'"' for x in times)+'\n'))
+        self.patches.append((ln['start']+vm.start(1),ln['start']+vm.end(1),'\n'+',\n'.join('"'+' '.join(dm._num(x,-1e7,1e7,'value') for x in row)+'"' for row in vecs)+'\n'))
+    def camera(self,selector,field,times,values):
+        cid=self.select('DmeCamera',selector)
+        if field=='fieldOfView':return self.float_property(cid,field,times,values)
+        if field not in ('position','orientation'):raise ValueError('Unsupported camera field')
+        tid=self.get(cid,'transform');target=self.channel(tid,field)
+        self.keyframes(target,'vector3' if field=='position' else 'quaternion',times,values)
+    def float_property(self,ident,field,times,values):
+        if not values or len(times)!=len(values):raise ValueError('Explicit raw times and values required')
+        out=self.channel(ident,field);mode=self.get(out,'mode');op=None;lo=0.;hi=1.
+        if mode=='1':
+            op=self.get(out,'fromElement')
+            if self.nodes[op]['type']!='DmeExpressionOperator' or self.get(op,'expr')!='lerp(value, lo, hi)' or self.get(out,'fromAttribute')!='result':raise ValueError('Unsupported operator')
+            lo=float(self.get(op,'lo'));hi=float(self.get(op,'hi'))
+            if not math.isfinite(lo) or not math.isfinite(hi) or hi<=lo:raise ValueError('Invalid operator bounds')
+            inp=self.channel(op,'value')
+        elif mode=='3':inp=out
+        else:raise ValueError('Unsupported output channel mode')
+        if self.get(inp,'mode')!='3' or self.get(inp,'fromAttribute')!='value':raise ValueError('Unsupported input channel')
+        control=self.get(inp,'fromElement')
+        if self.get(control,'channel')!=inp:raise ValueError('Control/channel link mismatch')
+        if op and any(v<lo or v>hi for v in values):raise ValueError('Outside operator bounds')
+        normalized=[(v-lo)/(hi-lo) for v in values] if op else values
+        self.keyframes(inp,'float',times,normalized)
+        self.scalar(control,'value','float',dm._num(normalized[0],-1e7,1e7,field))
+        if op:
+            self.scalar(op,'value','float',dm._num(normalized[0],-1e7,1e7,field))
+            self.scalar(op,'result','float',dm._num(values[0],-1e7,1e7,field))
+        self.scalar(ident,field,'float',dm._num(values[0],-1e7,1e7,field))
+    def light(self,selector,field,times,values):
+        if field not in ('intensity','range','attenuation'):raise ValueError('Unsupported light property')
+        if field=='attenuation' and any(v<0 or v>1 for v in values):raise ValueError('Invalid attenuation')
+        self.float_property(self.select('DmeGamePointLight',selector),field,times,values)
+    def root_position(self,selector,times,values):
+        """Replace a model root log and synchronize its first cached/control value."""
+        mid=self.select('DmeGameModel',selector);tid=self.get(mid,'transform');cid=self.channel(tid,'position')
+        if self.get(cid,'fromAttribute')!='valuePosition':raise ValueError('Unsupported root position input')
+        control=self.get(cid,'fromElement')
+        if self.nodes[control]['type']!='DmeTransformControl' or self.get(control,'positionChannel')!=cid:
+            raise ValueError('Root position control mismatch')
+        self.keyframes(cid,'vector3',times,values)
+        value=dm._vector(values[0],3,'position')
+        self.scalar(tid,'position','vector3',value);self.scalar(control,'valuePosition','vector3',value)
+    def finish(self):
+        edits=sorted(self.patches,key=lambda p:p[0]);
+        if any(a[1]>b[0] for a,b in zip(edits,edits[1:])):raise ValueError('Overlapping edits')
+        # Join once rather than repeatedly copying the entire text.
+        chunks=[];start=0
+        for a,b,replacement in edits:chunks.extend((self.text[start:a],replacement));start=b
+        chunks.append(self.text[start:]);return ''.join(chunks)

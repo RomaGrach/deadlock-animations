@@ -13,7 +13,10 @@ On a new computer read [setup](references/setup.md) first. Obtain the user's mac
 
 Use a callable native MCP when available. Otherwise use the configured bridge Python and call.py; no --tool lists schemas, --calls-file keeps a compound lifecycle in one connection. Read actual results and errors.
 
-- No Computer Use, mouse/keyboard input, visible windows, focus stealing or desktop switching. Do not control the user's editor. Original Steam files are read-only for S2FM; edit new scene copies.
+- Use the background MCP for authoring without mouse/keyboard input, focus stealing or desktop switching. Do not control the user's editor. Original Steam files are read-only for S2FM; edit new scene copies.
+- [Staging and cameras](references/staging-camera.md): match all reference events, block the set and route, validate framing before export.
+- [Motion sources](references/motion-selection.md): choose game clips, capture or constrained generation, and convert Kimodo SOMA motion for S2FM.
+- [Performance, props and review](references/performance.md): select the correct rig, build grips and faces, test handoffs and limit rerenders.
 - [Scene files](references/scene.md): saved DMX versus the open document, native operations and raw timing.
 - [Background lifecycle](references/background.md): owner UUID, shared resource queue, one connection, render completion and cleanup.
 - [Workflow](references/workflow.md): build/import/checkpoint/reload/render in one session.
