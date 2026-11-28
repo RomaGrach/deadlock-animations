@@ -9,6 +9,12 @@ if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))
     & $Python -X utf8 $PolicyScript
     if ($LASTEXITCODE) { throw 'SDK-scoped network policy failed' }
 } else {
+    # Create the receipt as the caller so it remains readable after the elevated write.
+    $receipt = Join-Path (Split-Path -Parent $PolicyScript) 'wfp_rules.json'
+    if (-not (Test-Path -LiteralPath $receipt)) {
+        $file = [IO.File]::Open($receipt, [IO.FileMode]::CreateNew)
+        $file.Dispose()
+    }
     # UAC is only for this SDK-scoped WFP helper. No editor is elevated.
     $child = Start-Process -FilePath $Python -ArgumentList $arguments -Verb RunAs -WindowStyle Hidden -Wait -PassThru
     if ($child.ExitCode) { throw 'SDK-scoped network policy failed or was declined' }

@@ -56,7 +56,7 @@ def inspect(config, mode, require_windows=True):
             'engine tools': sdk / 'game/bin/enginetools.txt',
             'SDK engine tools': sdk / 'game/bin/sdkenginetools.txt',
             'offline probe': sdk / '_guard_tools/csdk_net_probe.exe',
-            'VRF': bridge / 'tools/vrf20/Source2Viewer-CLI.exe',
+            'VRF': bridge / 'tools/vrf21/Source2Viewer-CLI.exe',
             'Python 3.12': Path(config.get('python312_home', '__missing__')) / 'pythonw.exe',
             'Python 3.8 DLL': Path(config.get('python38_home', '__missing__')) / 'python38.dll',
             'resource desk': Path(config.get('resource_desk', '__missing__')) / 'desk.py',

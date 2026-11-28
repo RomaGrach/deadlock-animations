@@ -155,7 +155,7 @@ def main():
             args=[str(SDK/'game/bin/win64/deadlock.exe'),'-allowmultiple','-insecure','-clientonly',
                   '-danger_mode_ignore_schema_mismatches','-tools','-multiple_tools_instances',
                   '-novconsole','-panoconsole','-addon','deadlock_sfm_check','-condebug','-console',
-                  '-windowed','-w','640','-h','360','-novid','+fps_max','30',
+                  '-windowed','-w','640','-h','360','-novid','+fps_max','120',
                   '+show_tool','s2fm_mcp','+path']
             environment=dict(os.environ,__COMPAT_LAYER='RunAsInvoker',CODEX_S2FM_MCP_WORKER=OWNER)
             process=DesktopProcess(args,SDK,environment,'winsta0\\'+desktop_name)

@@ -7,4 +7,10 @@ Keep one MCP connection alive for start/wait/open/edit/save/render/wait/finish/s
 
 Save a checkpoint before interruption. Native Save As can retain an old current-document title; returned checkpoint path is not proof it became current. Explicitly reload before subsequent edits/rendering of that copy.
 
-Wait for PNG count AND native render progress completion. Then finish_render verifies dimensions/frame count and full video decode. Errors trigger best-effort owned checkpoint/cleanup, but attempted cleanup is not proof. Confirm exact PID exited and lease released; on failure retain state/recovery evidence. Never kill processes by name.
+Wait for the expected image count and native render progress completion. Then finish_render verifies dimensions/frame count and full video decode. Errors trigger best-effort owned checkpoint/cleanup, but attempted cleanup is not proof. Confirm exact PID exited and lease released; on failure retain state/recovery evidence. Never kill processes by name.
+
+For a quicker Reels export, set `frame_format` to `exr` and `progressive_samples` to `8`. The EXR sequence uses lossless RLE compression, and the MP4 stage converts its linear RGB to sRGB. The override sets depth of field and motion blur to eight samples each while retaining the scene's enabled effects. Omit the override to use scene sample counts. The default frame format is PNG, and render status reports `frame_count` for either format.
+
+EXR frames take more disk space than PNG. Measure a representative shot when planning a long EXR sequence. Auto encoding uses NVIDIA NVENC when available and libx264 otherwise. Set `framerate` in `background_render_scene` or `background_finish_render` to match the saved scene's actual frame rate.
+
+The package's `render-reel.ps1` launches the saved Reels `Fast` and `Full` profiles. Locate the package through `installation.local.json`. Pass the scene's saved frame rate and expected frame count. A `-PlanOnly` run prints the exact tool arguments.

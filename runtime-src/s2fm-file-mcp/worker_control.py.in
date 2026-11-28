@@ -3,7 +3,9 @@ import ctypes
 import hashlib
 import json
 import os
+import re
 import sys
+import tempfile
 import uuid
 from pathlib import Path
 import subprocess
@@ -223,7 +225,11 @@ def open_scene(scene, *, owner):
             time.sleep(.25)
     return request('open_scene',owner=owner,scene=scene)
 
-def render(preview=False, *, owner,width=1280,height=720):
+def render(preview=False, *, owner, width=1280, height=720, frame_format='png', progressive_samples=None):
+    if frame_format not in ('png', 'exr'):
+        raise ValueError('frame_format must be png or exr')
+    if progressive_samples is not None and progressive_samples not in (8, 16, 32, 64, 128, 256):
+        raise ValueError('progressive_samples must be one of 8, 16, 32, 64, 128 or 256')
     if any(type(v) is not int or v<128 or v>4096 or v%2 for v in (width,height)) or width*height>3840*2160:raise ValueError('Use even render dimensions 128..4096, at most 8.3 MP')
     authorize(owner)
     current=request('scene_state',owner=owner)
@@ -235,11 +241,20 @@ def render(preview=False, *, owner,width=1280,height=720):
     while time.monotonic()<deadline:
         if 'CQMovieLayoffSettingsDialog' in request('scene_state',owner=owner)['dialogs']:break
         time.sleep(.2)
-    result=request('start_render',owner=owner,preview=bool(preview),width=width,height=height)
+    result = request('start_render', owner=owner, preview=bool(preview), width=width, height=height,
+                     frame_format=frame_format, progressive_samples=progressive_samples)
     result['owner']=canonical_owner(owner)
     result['job_id']=state().get('job_id')
     (HERE/'latest_render.json').write_text(json.dumps(result,indent=2),encoding='utf-8')
     return result
+
+def frame_sequence(result):
+    directory = Path(result['directory']).resolve()
+    extension = result.get('format', 'PNG').lower()
+    if not directory.is_relative_to(PROJECT / 'renders') or extension not in ('png', 'exr'):
+        raise ValueError('Unexpected render directory or frame format')
+    return directory, extension, list(directory.glob(f'*.{extension}'))
+
 
 def render_status(*, owner):
     authorize(owner)
@@ -247,13 +262,13 @@ def render_status(*, owner):
     if not path.exists():return {'state':'no_render_recorded'}
     result=json.loads(path.read_text())
     if result.get('owner')!=canonical_owner(owner):raise PermissionError('Render record has another or unknown owner')
-    directory=Path(result['directory']).resolve()
-    if not directory.is_relative_to(PROJECT/'renders'):raise ValueError('Unexpected render directory')
-    result['png_frames']=len(list(directory.glob('*.png')))
+    _, extension, frames = frame_sequence(result)
+    result['frame_count'] = len(frames)
+    result['png_frames'] = len(frames) if extension == 'png' else 0
     current=request('scene_state',owner=owner,timeout=5)
     result['render_dialog_active']='CQtMovieLayoffProgress' in current['dialogs']
-    result['complete']=bool(result.get('full_decode_passed') and result.get('expected_frames')==result['png_frames'] and not result['render_dialog_active'] and Path(result.get('video','')).is_file())
-    result['note']='Completion requires a recorded full video decode and the expected PNG count; closing the dialog alone is insufficient.'
+    result['complete']=bool(result.get('full_decode_passed') and result.get('expected_frames')==result['frame_count'] and not result['render_dialog_active'] and Path(result.get('video','')).is_file())
+    result['note']='Completion requires the expected image count, a closed dialog and a recorded full video decode.'
     return result
 
 def stop(*, owner):
@@ -263,45 +278,107 @@ def stop(*, owner):
     if any(w.get('modified') for w in current.get('windows',[])):raise ValueError('Background document has unsaved changes; save a copy first')
     return request('shutdown',owner=owner)
 
-def finish_render(expected_frames, framerate, output_name, *, owner):
+def encode_frames(ffmpeg, directory, extension, destination, expected_frames, framerate, video_encoder):
+    encoders = {
+        'h264_nvenc': ['-c:v', 'h264_nvenc', '-preset', 'p6', '-rc', 'vbr', '-cq', '18', '-b:v', '0'],
+        'libx264': ['-c:v', 'libx264', '-crf', '18'],
+    }
+    choices = ('h264_nvenc', 'libx264') if video_encoder == 'auto' else (video_encoder,)
+    command = [str(ffmpeg), '-hide_banner', '-loglevel', 'error', '-nostdin', '-framerate', str(framerate),
+               '-start_number', '0', '-i', str(directory / f'abrams%06d.{extension}'),
+               '-frames:v', str(expected_frames)]
+    filters = ['scale=in_range=full:out_range=tv:out_color_matrix=bt709', 'format=yuv420p']
+    if extension == 'exr':
+        # Source 2 writes linear RGB half-float EXR. Match the sRGB transfer of its PNG export.
+        filters[:0] = ['format=gbrpf32le',
+                       'zscale=tin=linear:pin=709:t=iec61966-2-1:p=709:rin=full:r=full',
+                       'format=gbrp']
+    command += ['-vf', ','.join(filters)]
+    video_flags = ['-pix_fmt', 'yuv420p', '-color_range', 'tv', '-colorspace', 'bt709',
+                   '-color_primaries', 'bt709', '-color_trc', 'iec61966-2-1', '-movflags', '+faststart']
+    for encoder in choices:
+        result = subprocess.run(command + encoders[encoder] + video_flags + ['-n', str(destination)],
+                                capture_output=True, timeout=300, creationflags=subprocess.CREATE_NO_WINDOW)
+        if result.returncode == 0:
+            return encoder
+        destination.unlink(missing_ok=True)
+    raise RuntimeError(f'{encoder} could not encode the frames: {result.stderr.decode(errors="replace")[-1500:]}')
+
+
+def finish_render(expected_frames, framerate, output_name, *, owner, video_encoder='auto'):
     authorize(owner)
     import re
     if not 1<=expected_frames<=10000 or not 1<=framerate<=120:raise ValueError('Invalid frame count or rate')
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,80}\.mp4',output_name):raise ValueError('Use a new ASCII MP4 name')
-    path=HERE/'latest_render.json';result=json.loads(path.read_text())
+    if video_encoder not in ('auto', 'h264_nvenc', 'libx264'):
+        raise ValueError('video_encoder must be auto, h264_nvenc or libx264')
+    path = HERE / 'latest_render.json'
+    result = json.loads(path.read_text())
     if result.get('owner')!=canonical_owner(owner):raise PermissionError('Render record has another or unknown owner')
-    directory=Path(result['directory']).resolve()
-    if not directory.is_relative_to(PROJECT/'renders'):raise ValueError('Unexpected output directory')
+    directory, extension, frames = frame_sequence(result)
     current=request('scene_state',owner=owner,timeout=5)
     if 'CQtMovieLayoffProgress' in current['dialogs']:raise ValueError('Render is still active')
-    expected=[directory/('abrams%06d.png'%i) for i in range(expected_frames)]
-    if len(list(directory.glob('*.png')))!=expected_frames or any(not p.is_file() for p in expected):raise ValueError('Frame sequence is missing, incomplete or unexpected')
-    video=directory/output_name
-    ffmpeg=Path(r'@FFMPEG@')
-    ffprobe=ffmpeg.with_name('ffprobe.exe')
-    if video.exists():
-        if result.get('video')!=str(video) or result.get('video_sha256')!=hashlib.sha256(video.read_bytes()).hexdigest():raise ValueError('Will not replace an existing video')
-    else:
-        subprocess.run([str(ffmpeg),'-hide_banner','-loglevel','error','-framerate',str(framerate),'-start_number','0','-i',str(directory/'abrams%06d.png'),'-frames:v',str(expected_frames),'-c:v','libx264','-crf','18','-pix_fmt','yuv420p','-movflags','+faststart','-n',str(video)],check=True,timeout=300,creationflags=subprocess.CREATE_NO_WINDOW)
-    probe=subprocess.run([str(ffprobe),'-v','error','-count_frames','-select_streams','v:0','-show_entries','stream=width,height,nb_read_frames,r_frame_rate,duration,pix_fmt','-of','json',str(video)],capture_output=True,check=True,timeout=60,creationflags=subprocess.CREATE_NO_WINDOW)
-    streams=json.loads(probe.stdout)['streams']
-    if len(streams)!=1 or int(streams[0]['nb_read_frames'])!=expected_frames or streams[0]['pix_fmt']!='yuv420p' or any(streams[0][key]!=result[key] for key in ('width','height')):raise ValueError('Encoded video failed frame/pixel format/dimension validation')
-    subprocess.run([str(ffmpeg),'-hide_banner','-loglevel','error','-xerror','-i',str(video),'-f','null','-'],capture_output=True,check=True,timeout=120,creationflags=subprocess.CREATE_NO_WINDOW)
-    result.update(complete=True,expected_frames=expected_frames,actual_frames=expected_frames,video=str(video),full_decode_passed=True,video_sha256=hashlib.sha256(video.read_bytes()).hexdigest(),media=streams[0])
+    expected = [directory / f'abrams{i:06d}.{extension}' for i in range(expected_frames)]
+    if len(frames) != expected_frames or any(not p.is_file() for p in expected):
+        raise ValueError('Frame sequence is missing, incomplete or unexpected')
+    video = directory / output_name
+    ffmpeg = Path(r'@FFMPEG@')
+    ffprobe = ffmpeg.with_name('ffprobe.exe')
+    encoder = result.get('video_encoder')
+    with tempfile.TemporaryDirectory(prefix='encode-', dir=directory) as scratch:
+        if video.exists():
+            if result.get('video')!=str(video) or result.get('video_sha256')!=hashlib.sha256(video.read_bytes()).hexdigest():
+                raise ValueError('Will not replace an existing video')
+            candidate = video
+        else:
+            candidate = Path(scratch) / output_name
+            encoder = encode_frames(ffmpeg, directory, extension, candidate, expected_frames, framerate, video_encoder)
+        probe = subprocess.run([str(ffprobe), '-v', 'error', '-count_frames', '-select_streams', 'v:0',
+                                '-show_entries', 'stream=width,height,nb_read_frames,r_frame_rate,duration,pix_fmt,color_range,color_space,color_transfer',
+                                '-of', 'json', str(candidate)], capture_output=True, check=True, timeout=60,
+                               creationflags=subprocess.CREATE_NO_WINDOW)
+        streams = json.loads(probe.stdout)['streams']
+        if (len(streams)!=1 or int(streams[0]['nb_read_frames'])!=expected_frames or streams[0]['pix_fmt']!='yuv420p'
+                or any(streams[0][key]!=result[key] for key in ('width','height'))):
+            raise ValueError('Encoded video failed frame/pixel format/dimension validation')
+        subprocess.run([str(ffmpeg), '-hide_banner', '-loglevel', 'error', '-xerror', '-i', str(candidate), '-f', 'null', '-'],
+                       capture_output=True, check=True, timeout=120, creationflags=subprocess.CREATE_NO_WINDOW)
+        if candidate != video:
+            candidate.rename(video)
+    result.update(complete=True, expected_frames=expected_frames, actual_frames=expected_frames, video=str(video),
+                  full_decode_passed=True, video_sha256=hashlib.sha256(video.read_bytes()).hexdigest(),
+                  media=streams[0], video_encoder=encoder)
     path.write_text(json.dumps(result,indent=2),encoding='utf-8')
     return result
 
-def render_scene(scene, expected_frames, preview, output_name, timeout_seconds, *, owner,width=1280,height=720):
+
+def native_finished_frame_count(prefix):
+    """Read the native completion line once it has been written."""
+    for report in prefix.parent.glob(prefix.name + '_*.txt'):
+        try:
+            with report.open('rb') as log:
+                log.seek(max(0, log.seek(0, 2) - 512))
+                finished = re.search(rb'finished rendering (\d+) frames?\b', log.read(), re.IGNORECASE)
+        except OSError:
+            continue
+        if finished:
+            return int(finished.group(1))
+    return None
+
+
+def render_scene(scene, expected_frames, preview, output_name, timeout_seconds, *, owner, width=1280, height=720,
+                 frame_format='png', progressive_samples=None, video_encoder='auto', framerate=24):
     owner=canonical_owner(owner)
     """Complete owned work before the short-lived MCP transport closes its job."""
     scene=checked_scene(scene)
-    if not 60<=timeout_seconds<=900:raise ValueError('Timeout must be 60..900 seconds')
+    if not 60 <= timeout_seconds <= 7200:
+        raise ValueError('Timeout must be 60..7200 seconds')
     before=status(owner)
     if before.get('state') in ['running','starting','waiting_for_resources']:raise ValueError('A worker already exists. Use its current live MCP session; this batch will not take over another session')
     deadline=time.monotonic()+timeout_seconds
     started=start(owner);launched=False;completed=False
     try:
-        ready=wait_ready(owner, max(1,deadline-time.monotonic()), started['launcher_pid'])
+        ready = wait_ready(owner, min(180, max(1, deadline-time.monotonic())), started['launcher_pid'])
         launched=True
         desktop=ready['desktop']
         open_scene(scene,owner=owner)
@@ -313,16 +390,23 @@ def render_scene(scene, expected_frames, preview, output_name, timeout_seconds, 
         else:raise TimeoutError('Scene loading not confirmed')
         # Let native deferred map/document work settle before asking for export.
         time.sleep(1)
-        pending=render(preview,owner=owner,width=width,height=height)
+        pending = render(preview, owner=owner, width=width, height=height, frame_format=frame_format,
+                         progressive_samples=progressive_samples)
         while time.monotonic()<deadline:
             current=request('scene_state',owner=owner,timeout=10)
-            count=len(list(Path(pending['directory']).glob('*.png')))
-            if 'CQtMovieLayoffProgress' not in current['dialogs'] and count==expected_frames:
-                time.sleep(.25)
-                if 'CQtMovieLayoffProgress' not in request('scene_state',owner=owner)['dialogs']:break
+            _, _, frames = frame_sequence(pending)
+            count = len(frames)
+            if 'CQtMovieLayoffProgress' not in current['dialogs']:
+                finished_total = native_finished_frame_count(Path(pending['prefix']))
+                if finished_total is not None and finished_total != expected_frames:
+                    raise ValueError(f'The scene rendered {finished_total} frames; the job requested {expected_frames}.')
+                if count == expected_frames:
+                    time.sleep(.25)
+                    if 'CQtMovieLayoffProgress' not in request('scene_state',owner=owner)['dialogs']:
+                        break
             time.sleep(.5)
         else:raise TimeoutError('Native render deadline exceeded')
-        result=finish_render(expected_frames,24,output_name,owner=owner)
+        result = finish_render(expected_frames, framerate, output_name, owner=owner, video_encoder=video_encoder)
         result['desktop_verification']=desktop
         result['computer_use_used']=False
         completed=True
