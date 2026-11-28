@@ -1,0 +1,17 @@
+{
+  "fast": {
+    "width": 1080,
+    "height": 1920,
+    "preview": false,
+    "frame_format": "exr",
+    "progressive_samples": 8,
+    "video_encoder": "auto"
+  },
+  "full": {
+    "width": 1080,
+    "height": 1920,
+    "preview": false,
+    "frame_format": "exr",
+    "video_encoder": "auto"
+  }
+}

@@ -41,7 +41,7 @@
     {
       "file": "s2fm-file-mcp/native_tools.py",
       "source_sha256": "006631e90dacfe5cea768fd4331e02186b93c82b19561428fb597cb2e4e64e96",
-      "template_sha256": "006631e90dacfe5cea768fd4331e02186b93c82b19561428fb597cb2e4e64e96"
+      "template_sha256": "9d4c39b6e12652a3d4a0a1485edb7a7e28759858c6bcdf250fa56f0bf3f419ab"
     },
     {
       "file": "s2fm-file-mcp/resource_tools.py",
@@ -81,7 +81,7 @@
     {
       "file": "s2fm-file-mcp/server.py",
       "source_sha256": "e5db4dccb282027cb00edf7615e945811e2733a369ea54f76d9a54be6b972c02",
-      "template_sha256": "f0fd9514d92f878220a23abbd9fe9a83c5c61f551c4a113663992c815a3e0dd9"
+      "template_sha256": "fc6840669ebf8fe3a35c33669cfbff562dc3ae79c2f257e345bfa04f24a4be4a"
     },
     {
       "file": "s2fm-file-mcp/skeleton_pose.py",
@@ -91,7 +91,7 @@
     {
       "file": "s2fm-file-mcp/source2_assets.py",
       "source_sha256": "db33708083eaf82626244ee88c7b6579bbd604bda8f949ff4140fb7262f6ee42",
-      "template_sha256": "487705c2432868dad2ccfdacd58502a1c4ea4f1b7c1866b9d864c82c49e27c03"
+      "template_sha256": "975d77ac61c619adeec4debff8fd211fa4ee8c53b716df164d55019bac81bc1c"
     },
     {
       "file": "s2fm-file-mcp/tools_momask.py",
@@ -116,12 +116,12 @@
     {
       "file": "s2fm-file-mcp/worker.py",
       "source_sha256": "6e623d8023aa36c33361e1f46c516e039408168d0331b5be93a8b2b2f317d8d5",
-      "template_sha256": "cfad0cc9e15034ab8c73b2611c1bab55ed6ec13ced8a0a58b13b319d592057d1"
+      "template_sha256": "381e2e1160b65b5da8721c58a6b0de197106fa6e724cf2e7125f81a8ac139e9b"
     },
     {
       "file": "s2fm-file-mcp/worker_control.py",
       "source_sha256": "1768c61a6a48d91ba6acacf49a1d76f2f2f206e8c6e960a924d710f8e1acada3",
-      "template_sha256": "2cd374b1f621984571c5b3ef75b266744e50c1f474e72e9958e3e8ffee56eeef"
+      "template_sha256": "b2a9cc80e0489f028e3af7d2bf2a9b26373fdc3fbe219c627c6dc78ce5e55d68"
     },
     {
       "file": "s2fm-file-mcp/native/bridge.c",
@@ -136,7 +136,7 @@
     {
       "file": "s2fm-file-mcp/native/bridge_operations.py",
       "source_sha256": "005d12120c28e4853ed41d4005fa607f675d859b6322b578fe43f476309bd9bc",
-      "template_sha256": "8c5e61a8ed6e9629f8f1d1898ff8406c200ec2ec8af3bccfa71397ca371c40c7"
+      "template_sha256": "bb180e981f6e514e79190b3af20378c4b6a0bb7855be981e0f603c64fb7cefae"
     },
     {
       "file": "s2fm-file-mcp/native/hero_operations.py",

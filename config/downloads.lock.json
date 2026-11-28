@@ -21,15 +21,15 @@
       "sha256": "529e78a9cec6cd7e3e014f7ecd8bda0c113969d4ed0f2efeedb85c30943325b8"
     },
     "ffmpeg": {
-      "url": "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.0.2-essentials_build.zip",
+      "url": "https://github.com/GyanD/codexffmpeg/releases/download/9.0.2/ffmpeg-9.0.2-essentials_build.zip",
       "file": "ffmpeg-9.0.2.zip",
       "sha256": "60f467265b1e312373dbcd92200c2618a74850f98d3d078e94296bb3fa2047ba",
       "marker": "ffmpeg-9.0.2-essentials_build/bin/ffmpeg.exe"
     },
     "vrf": {
-      "url": "https://github.com/ValveResourceFormat/ValveResourceFormat/releases/download/20.0/cli-windows-x64.zip",
-      "file": "vrf-cli-20.0.zip",
-      "sha256": "d32ab327b8bbb42a2528866afb03bb582bdb779d0005488da32b90292afd3ff5"
+      "url": "https://github.com/ValveResourceFormat/ValveResourceFormat/releases/download/21.1/cli-windows-x64.zip",
+      "file": "vrf-cli-21.1.zip",
+      "sha256": "cd01665e4d31d70c1081546a697eb5654f30718000fef1a2bb0654ae044d659e"
     },
     "tcc": {
       "url": "https://download.savannah.gnu.org/releases/tinycc/tcc-0.9.27-win64-bin.zip",

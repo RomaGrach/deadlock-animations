@@ -183,7 +183,7 @@ with py7zr.SevenZipFile(sys.argv[1]) as z:
         # Resolve wheels against Python 3.8, not the setup interpreter.
         py38 = Path(config['python38_home'])/'python.exe'
         self.pip(py38,'PySide2==5.15.2.1','shiboken2==5.15.2.1',target=bridge/'runtime38')
-        self.archive('vrf',bridge/'tools/vrf20','Source2Viewer-CLI.exe')
+        self.archive('vrf',bridge/'tools/vrf21','Source2Viewer-CLI.exe')
         compiler = self.archive('tcc',self.root/'tools/tcc','tcc/tcc.exe')/'tcc/tcc.exe'
         dll = bridge/'native/s2fm_mcp.dll'
         run([compiler,'-shared','-o',dll,bridge/'native/bridge.c','-luser32'])

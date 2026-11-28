@@ -178,14 +178,32 @@ def dispatch(request,app,objects):
         dialogs=[o for o in QtWidgets.QApplication.topLevelWidgets() if o.metaObject().className()=='CQMovieLayoffSettingsDialog']
         if len(dialogs)!=1:raise ValueError('Export settings dialog unavailable')
         dialog=dialogs[0]
+        image_format = request.get('frame_format', 'png').upper()
+        if image_format not in ('PNG', 'EXR'):
+            raise ValueError('Use PNG or EXR for image sequence export')
+        progressive_samples = request.get('progressive_samples')
+        sample_choice = None if progressive_samples is None else f'{progressive_samples} (override)'
         def normalized_label(text):
             return ''.join(str(text).replace('&','').casefold().split())
         resolution_edits=[]
+        format_combo = None
+        compression_combo = None
+        sample_combos = []
         combos=dialog.findChildren(QtWidgets.QComboBox)
         for combo in combos:
             items=[combo.itemText(i) for i in range(combo.count())]
             if 'Image Sequence' in items:combo.setCurrentIndex(items.index('Image Sequence'))
-            elif 'PNG' in items:combo.setCurrentIndex(items.index('PNG'))
+            elif 'PNG' in items:
+                if image_format not in items:
+                    raise ValueError(f'Native export does not offer {image_format}')
+                combo.setCurrentIndex(items.index(image_format))
+                format_combo = combo
+            elif image_format == 'EXR' and {'None', 'RLE', 'ZIP'}.issubset(items):
+                combo.setCurrentIndex(items.index('RLE'))
+                compression_combo = combo
+            elif sample_choice and 'Use Camera Settings' in items and sample_choice in items:
+                combo.setCurrentIndex(items.index(sample_choice))
+                sample_combos.append(combo)
             elif '1280 x 720 (720p)' in items:
                 combo.setCurrentIndex(items.index('1280 x 720 (720p)'))
                 resolution_edits=[e for e in dialog.findChildren(QtWidgets.QLineEdit) if e.text() in ('1280','720')]
@@ -208,6 +226,12 @@ def dispatch(request,app,objects):
         edits[0].setText(str(prefix))
         edits[0].editingFinished.emit()
         dialog.UpdateDocumentFromUI()
+        if format_combo is None or format_combo.currentText() != image_format:
+            raise ValueError('The native dialog did not retain the requested frame format')
+        if image_format == 'EXR' and (compression_combo is None or compression_combo.currentText() != 'RLE'):
+            raise ValueError('The native dialog did not confirm lossless EXR RLE compression')
+        if sample_choice and (len(sample_combos) != 2 or any(combo.currentText() != sample_choice for combo in sample_combos)):
+            raise ValueError('The native dialog did not confirm both progressive sample counts')
         # Read actual controls after UpdateDocumentFromUI, rather than returning
         # requested values as if the native exporter had confirmed them.
         combo_readback=[{'name':c.objectName(),'items':[c.itemText(i) for i in range(c.count())],
@@ -243,7 +267,7 @@ def dispatch(request,app,objects):
                   'combos':combo_readback,'edits':edit_readback,'dimensions':dimensions,
                   'fps':fps,'fps_controls':fps_controls,'fps_provenance':'explicit_native_control' if fps is not None else 'unknown_not_exposed_or_ambiguous'}
         QtCore.QTimer.singleShot(0,dialog.OnExport)
-        return {'scheduled':True,'directory':str(directory),'prefix':str(prefix),'format':'PNG','width':dimensions['width'],'height':dimensions['height'],
+        return {'scheduled':True,'directory':str(directory),'prefix':str(prefix),'format':image_format,'width':dimensions['width'],'height':dimensions['height'],
                 'requested_dimensions':{'width':width,'height':height},'native_export_settings':readback,'complete':False}
     if operation=='export_settings':
         dialogs=[o for o in QtWidgets.QApplication.topLevelWidgets() if o.metaObject().className()=='CQMovieLayoffSettingsDialog']

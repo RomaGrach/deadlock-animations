@@ -237,28 +237,36 @@ def background_open_scene(owner: str,scene: str) -> dict:
     return worker_control.open_scene(scene,owner=owner)
 
 @tool()
-def background_render(owner: str,preview: bool=False,width: int=1280,height: int=720) -> dict:
-    """Schedule native S2FM PNG image-sequence export with explicit even dimensions (default 1280x720), in a NEW project renders subfolder. Requires an open scene and a GPU lease held by the worker. Returns a pending render, not a finished video."""
+def background_render(owner: str, preview: bool=False, width: int=1280, height: int=720,
+                      frame_format: str='png', progressive_samples: int|None=None) -> dict:
+    """Schedule a native S2FM image sequence in a new project render folder. Use PNG or lossless RLE EXR. progressive_samples sets both depth-of-field and motion-blur counts when those effects are enabled. Requires an open owned scene."""
     import worker_control
-    return worker_control.render(preview,owner=owner,width=width,height=height)
+    return worker_control.render(preview, owner=owner, width=width, height=height, frame_format=frame_format,
+                                 progressive_samples=progressive_samples)
 
 @tool()
 def background_render_status(owner: str) -> dict:
-    """Read the latest background render's PNG count and native progress dialog state. Does not assert completion or start work."""
+    """Read the latest background render's image count and native progress dialog state. Does not assert completion or start work."""
     import worker_control
     return worker_control.render_status(owner=owner)
 
 @tool()
-def background_render_scene(owner: str,scene: str,expected_frames: int,preview: bool=False,output_name: str='S2FM_Render.mp4',timeout_seconds: int=600,width: int=1280,height: int=720) -> dict:
-    """Complete a background render in ONE MCP call: resource lease, start private-desktop worker, load a project scene, export PNG, encode/fully decode MP4, stop own worker and release resources. No Computer Use. Requires no existing worker. Client read timeout must exceed timeout_seconds; use the bundled call.py --timeout 900 for short-lived clients. Expected frames must match the saved scene's duration at 24 fps."""
+def background_render_scene(owner: str, scene: str, expected_frames: int, preview: bool=False,
+                            output_name: str='S2FM_Render.mp4', timeout_seconds: int=600, width: int=1280,
+                            height: int=720, frame_format: str='png', progressive_samples: int|None=None,
+                            video_encoder: str='auto', framerate: float=24) -> dict:
+    """Render a saved scene on a private worker, finish and fully decode the MP4, and release the worker. Use PNG or lossless RLE EXR and optionally override progressive samples. Set framerate and expected_frames to match the saved scene. Client read timeout must exceed timeout_seconds."""
     import worker_control
-    return worker_control.render_scene(scene,expected_frames,preview,output_name,timeout_seconds,owner=owner,width=width,height=height)
+    return worker_control.render_scene(scene, expected_frames, preview, output_name, timeout_seconds,
+                                       owner=owner, width=width, height=height, frame_format=frame_format,
+                                       progressive_samples=progressive_samples, video_encoder=video_encoder, framerate=framerate)
 
 @tool()
-def background_finish_render(owner: str,expected_frames: int,framerate: float=24,output_name: str='S2FM_Render.mp4') -> dict:
-    """Finish the latest inactive render: require a complete contiguous PNG sequence, encode H.264 yuv420p MP4, probe every frame and fully decode it. Existing unrelated outputs are never overwritten. This validates media, not the artistic result."""
+def background_finish_render(owner: str, expected_frames: int, framerate: float=24,
+                             output_name: str='S2FM_Render.mp4', video_encoder: str='auto') -> dict:
+    """Encode the complete native image sequence to H.264 yuv420p MP4 and verify every frame. Auto uses NVIDIA NVENC with a libx264 fallback. EXR is converted from linear RGB to sRGB before encoding."""
     import worker_control
-    return worker_control.finish_render(expected_frames,framerate,output_name,owner=owner)
+    return worker_control.finish_render(expected_frames, framerate, output_name, owner=owner, video_encoder=video_encoder)
 
 @tool()
 def background_stop(owner: str) -> dict:

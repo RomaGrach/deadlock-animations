@@ -260,14 +260,14 @@ def register(mcp,read_scene,write_copy,channel_parts):
 
     @tool()
     def background_wait_render_progress(owner: str,minimum_frames: int=1,require_idle: bool=False,timeout_seconds: int=60) -> dict:
-        """Wait for observed PNG progress and optionally for the native render dialog to close. This does not certify render completion or media validity."""
+        """Wait for observed image progress and optionally for the native render dialog to close. This does not certify render completion or media validity."""
         if type(minimum_frames) is not int or not 0<=minimum_frames<=10000 or type(require_idle) is not bool or (minimum_frames==0 and not require_idle):
             raise ValueError('Invalid progress requirements')
         if type(timeout_seconds) is not int or not 1<=timeout_seconds<=900:
             raise ValueError('Invalid wait timeout')
         def progressed():
             state=worker.render_status(owner=owner)
-            count=state.get('png_frames')
+            count=state.get('frame_count')
             active=state.get('render_dialog_active')
             if type(count) is not int or count<0 or type(active) is not bool:
                 return None
@@ -276,9 +276,9 @@ def register(mcp,read_scene,write_copy,channel_parts):
 
     @tool()
     def background_wait_render(owner: str,expected_frames: int,timeout_seconds: int=600) -> dict:
-        """Wait in code for expected PNGs and the native progress dialog to finish. A separate finish_render command encodes and fully validates the video."""
+        """Wait in code for the expected image count and the native progress dialog to finish. A separate finish_render command encodes and fully validates the video."""
         if not 1<=expected_frames<=10000 or not 1<=timeout_seconds<=900:raise ValueError('Invalid wait limits')
         def finished():
             state=worker.render_status(owner=owner)
-            return state if state['png_frames']==expected_frames and not state['render_dialog_active'] else None
+            return state if state['frame_count']==expected_frames and not state['render_dialog_active'] else None
         return wait_until(finished,timeout_seconds,'native render')

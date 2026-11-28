@@ -7,7 +7,7 @@ import zlib
 
 DEFAULT_VPK = Path(r'@SDK@\game\citadel\pak01_dir.vpk')
 ORIGINAL_GAME_VPK = Path(r'@GAME_VPK@')
-DEFAULT_VRF = Path(__file__).resolve().parent / 'tools' / 'vrf20' / 'Source2Viewer-CLI.exe'
+DEFAULT_VRF = Path(__file__).resolve().parent / 'tools' / 'vrf21' / 'Source2Viewer-CLI.exe'
 LINE = re.compile(r'^(models/(?:heroes|heroes_staging|heroes_wip)/[^\s]+\.vmdl_c) CRC:([0-9a-fA-F]+) size:(\d+)\s*$')
 
 def validate_resource(path):
